@@ -33,6 +33,7 @@ func TestNewJournal(t *testing.T) {
 		{"balanced only in total across currencies", "k", []Leg{leg(a, -100, gbp), leg(b, 100, eur)}, ErrUnbalanced},
 		{"one leg", "k", []Leg{leg(a, 0, gbp)}, ErrTooFewLegs},
 		{"zero leg", "k", []Leg{leg(a, 0, gbp), leg(b, 0, gbp)}, ErrZeroLeg},
+		{"same account in two currencies", "k", []Leg{leg(a, -100, gbp), leg(a, 100, eur), leg(b, 100, gbp), leg(b, -100, eur)}, ErrAccountCurrency},
 		{"no key", "", []Leg{leg(a, -1, gbp), leg(b, 1, gbp)}, ErrNoKey},
 		{"overflow", "k", []Leg{leg(a, 1<<62, gbp), leg(b, 1<<62, gbp), leg(gen.New(), 1<<62, gbp)}, money.ErrOverflow},
 	}

@@ -20,6 +20,8 @@ var (
 	ErrUnbalanced  = errors.New("ledger: journal does not balance to zero per currency")
 	ErrNoKey       = errors.New("ledger: journal needs an idempotency key")
 	ErrNoReference = errors.New("ledger: journal needs a reference")
+	// ErrAccountCurrency: one journal names the same account in two currencies.
+	ErrAccountCurrency = errors.New("ledger: an account appears in more than one currency")
 )
 
 // Leg is one signed amount on one account: positive increases the account,
@@ -52,11 +54,16 @@ func NewJournal(jid id.ID, key, kind, refType string, refID id.ID, legs []Leg) (
 		return Journal{}, ErrTooFewLegs
 	}
 	sums := map[string]int64{}
+	acctCur := map[id.ID]string{}
 	for _, l := range legs {
 		if l.Amount.IsZero() {
 			return Journal{}, ErrZeroLeg
 		}
 		code := l.Amount.Currency().Code()
+		if prev, seen := acctCur[l.Account]; seen && prev != code {
+			return Journal{}, ErrAccountCurrency
+		}
+		acctCur[l.Account] = code
 		s, ok := money.AddInt64(sums[code], l.Amount.Minor())
 		if !ok {
 			return Journal{}, money.ErrOverflow

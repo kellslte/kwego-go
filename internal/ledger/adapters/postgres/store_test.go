@@ -285,6 +285,14 @@ func TestDatabaseItselfRefusesBadWrites(t *testing.T) {
 		SELECT j.id, $1::uuid, 'GBP', 7 FROM j`, w); err == nil {
 		t.Error("unbalanced journal committed")
 	}
+	// An entry in the wrong currency for its account is refused by the composite FK.
+	if _, err := e.pool.Exec(ctx, `
+		WITH j AS (INSERT INTO ledger.journals (id, idempotency_key, request_hash, kind, reference_type, reference_id)
+		           VALUES (gen_random_uuid(), 'raw-cur', '\x00', 'x', 'x', gen_random_uuid()) RETURNING id)
+		INSERT INTO ledger.entries (journal_id, account_id, currency, amount)
+		SELECT j.id, $1::uuid, 'EUR', 7 FROM j`, w); err == nil {
+		t.Error("entry in a different currency from its account was accepted")
+	}
 	// A direct overdraft of a wallet is refused by the CHECK even without the app.
 	if _, err := e.pool.Exec(ctx, `UPDATE ledger.balances SET balance = -1 WHERE account_id = $1`, w); err == nil {
 		t.Error("negative wallet balance allowed")

@@ -106,7 +106,11 @@ func (s *Store) Post(ctx context.Context, j domain.Journal) (id.ID, bool, error)
 				return money.ErrOverflow
 			}
 			deltas[l.Account] = s
-			cur[l.Account] = l.Amount.Currency().Code()
+			code := l.Amount.Currency().Code()
+			if prev, seen := cur[l.Account]; seen && prev != code {
+				return app.ErrCurrencyMismatch // defence in depth: the domain already refuses this
+			}
+			cur[l.Account] = code
 		}
 		accounts := make([]id.ID, 0, len(deltas))
 		for a := range deltas {
