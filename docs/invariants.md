@@ -1,0 +1,46 @@
+# Invariants charter
+
+Every item below must be enforced by code, a database constraint, or a test. When you add a money-moving feature, say which invariants it touches in the PR.
+
+Status: items marked **[enforced]** have a test or constraint in this repository today; the rest are charter for the capabilities not built yet.
+
+These were learned in this codebase's reviews and incidents. **Every one becomes code, a constraint or a test.** Each cites the source in the repository's rules or this audit.
+
+**Money**
+1. **[enforced]** Money is an integer minor-unit amount with a currency; there are no floats in the domain.
+2. Amounts, rates, fees, currencies, ownership and status are **never trusted from the client**; the server computes them from a quote.
+3. **[enforced]** Debit, credit and the record of it are **one atomic ledger journal**.
+4. **[enforced]** Journals balance to zero per currency; ledger rows are immutable.
+5. **[enforced]** No overdraft except named internal accounts.
+
+**Providers and outcomes**
+6. **Reservation before any provider call**; never debit again on top of a reservation.
+7. A claim (execution identity) is taken before the call and is server-generated and stable across retries.
+8. **No provider call inside a database transaction.**
+9. An uncertain outcome is recorded and reconciled; **never auto-refund a maybe-success**, never blind-retry.
+10. Only a *pre-submission* failure may release a reservation, through the idempotent reversal.
+11. Verification or quote **expiry after submission** never authorises refund, retry or resubmission.
+12. Late, duplicate or out-of-order webhooks cannot resurrect or overwrite a terminal state.
+13. Unknown provider statuses fail closed.
+14. Webhooks are verified, archived and de-duplicated before they act.
+15. Idempotency keys are mandatory on mutating money operations and enforced by a constraint.
+
+**Policy and safety**
+16. **One eligibility chain** decides every money-moving action, with a reason code logged.
+17. **Readiness fails closed**: an enabled row is not operational readiness; missing configuration means not ready.
+18. Capabilities default to **off**; kill switches exist for every provider and money path.
+19. Money-affecting control changes need four-eyes approval and leave history.
+20. Transaction access approval (super admin) precedes transacting.
+21. Every execution path, not only the happy one, holds the guard: direct calls, alternative routes, retries, workers.
+
+**Data**
+22. **[enforced]** Financial rows are never deleted by cascade; accounts are closed, not erased.
+23. Personal and KYC data is encrypted at rest, never logged, and never returned beyond what the client needs.
+24. Verification evidence is bound to the exact bank, account, name, country and environment it was obtained for.
+25. A name match is exact or refused; a near match is refused.
+26. No secrets in the database, the repository or logs.
+
+**Operations**
+27. Reconciliation is a scheduled, first-class process with alerts, not an incident response.
+28. Every access to production-like systems is explicit and recorded.
+29. Tests that need a database use their own, never a shared one.

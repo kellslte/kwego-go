@@ -1,0 +1,38 @@
+version: "2"
+linters:
+  default: standard
+  enable: [depguard, errcheck, gosec, staticcheck, revive, bodyclose, noctx, forbidigo]
+  settings:
+    revive:
+      # Doc comments on every exported name are noise for an internal codebase;
+      # comments explain why, and names carry the what.
+      rules:
+        - {name: blank-imports}
+        - {name: context-as-argument}
+        - {name: dot-imports}
+        - {name: error-return}
+        - {name: error-strings}
+        - {name: errorf}
+        - {name: increment-decrement}
+        - {name: indent-error-flow}
+        - {name: range}
+        - {name: receiver-naming}
+        - {name: time-naming}
+        - {name: unexported-return}
+        - {name: var-declaration}
+        - {name: var-naming}
+    forbidigo:
+      forbid:
+        - pattern: '^time\.Now$'
+          msg: inject a clock; only platform/clock and adapters may call time.Now
+    depguard:
+      rules:
+        core:
+          files: ["**/internal/*/domain/**", "**/internal/*/app/**"]
+          deny:
+            - {pkg: net/http, desc: "core must not know HTTP"}
+            - {pkg: math/rand, desc: "inject randomness"}
+            - {pkg: github.com/jackc, desc: "core must not know the database driver"}
+  exclusions:
+    rules:
+      - {path: _test\.go, linters: [gosec, forbidigo]}
