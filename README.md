@@ -51,7 +51,9 @@ export KWEGO_DATABASE_URL='postgres://postgres:kwegogo_local_only@127.0.0.1:5543
 make migrate
 
 # 3  the worker (sweeps, reconciles, audits; metrics on :9100)
+export KWEGO_PAYOUT_CURRENCIES=GBP:2
 export KWEGO_PROVIDERS=reference
+make provision   # opens the platform ledger accounts; the worker refuses to start without them
 export KWEGO_PROVIDER_REFERENCE_BASE_URL=http://127.0.0.1:9090
 export KWEGO_PROVIDER_REFERENCE_ALLOW_INSECURE=true   # sandbox only; https is otherwise required
 export KWEGO_PROVIDER_REFERENCE_KEY_ID=kwego
@@ -175,6 +177,7 @@ The worker runs two jobs: **sweep** (resume stuck payouts, look up open ones wit
 | ---------------------------------- | ---------------------------------------------------------------------------------------- |
 | Tests skip or fail to connect      | `make db-up`; `KWEGO_TEST_DSN` is set by the Makefile                                    |
 | `test/arch` fails                  | You imported across a layer or context boundary; move the code, don't edit the test      |
+| Worker exits "missing platform account" / `/readyz` 503 | Run `make provision` (needs `KWEGO_PAYOUT_CURRENCIES`) |
 | `config: ... is required` at start | See `.env.example`; secrets must be 16+ characters                                       |
 | Provider refused at start          | https required; `ALLOW_INSECURE` is for the local sandbox only                           |
 | Payout stays `uncertain`           | By design; check the provider, then a staff resolution (four-eyes)                       |

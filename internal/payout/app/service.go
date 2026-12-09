@@ -592,6 +592,10 @@ type ProviderEvent struct {
 	Settled   bool // true: settled; false: definitively failed
 	Reference string
 	Code      string
+	// StrictRef: this provider's webhook id is the same id it returned when it accepted the payout,
+	// so a settlement naming a different id is a contradiction. A dialect sets it only after confirming
+	// that against the provider's documentation: some providers use different ids in different places.
+	StrictRef bool
 }
 
 // ApplyProviderEvent applies a settlement or failure. Duplicates are no-ops;
@@ -608,6 +612,10 @@ func (s *Service) ApplyProviderEvent(ctx context.Context, ev ProviderEvent) erro
 	}
 	now := s.d.Clock.Now()
 	if ev.Settled {
+		if ev.StrictRef && p.ProviderRef != "" && ev.Reference != p.ProviderRef {
+			s.d.Log.Error("provider event refused: settlement names a different provider reference", "payout", p.ID)
+			return ErrConflictingOutcome
+		}
 		_, err = s.apply(ctx, p.ID, func(c domain.Payout) (domain.Payout, error) { return c.Settle(ev.Reference, now) })
 		if err != nil {
 			return s.duplicateOrConflict(ctx, err, p.ID, domain.Settled)

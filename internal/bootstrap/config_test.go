@@ -11,7 +11,7 @@ import (
 func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
 var good = map[string]string{
-	"KWEGO_DATABASE_URL": "postgres://x", "KWEGO_PROVIDERS": "reference",
+	"KWEGO_DATABASE_URL": "postgres://x", "KWEGO_PROVIDERS": "reference", "KWEGO_PAYOUT_CURRENCIES": "GBP:2, ngn:2",
 	"KWEGO_PROVIDER_REFERENCE_BASE_URL": "https://api.example.com", "KWEGO_PROVIDER_REFERENCE_KEY_ID": "k",
 	"KWEGO_PROVIDER_REFERENCE_SECRET":          "0123456789abcdef",
 	"KWEGO_PROVIDER_REFERENCE_WEBHOOK_SECRETS": "0123456789abcdef, fedcba9876543210",
@@ -96,5 +96,17 @@ func TestMetricsAddressMustBeLoopbackUnlessOptedIn(t *testing.T) {
 	}
 	if _, err := bootstrap.LoadConfig(env(with(map[string]string{"KWEGO_METRICS_ADDR": ":9100", "KWEGO_METRICS_PUBLIC": "true"}))); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPayoutCurrenciesAreParsedAndRequiredWithAProvider(t *testing.T) {
+	c, err := bootstrap.LoadConfig(env(good))
+	if err != nil || len(c.Currencies) != 2 || c.Currencies[1].Code() != "NGN" {
+		t.Fatalf("%v %+v", err, c.Currencies)
+	}
+	for _, bad := range []string{"-", "GBP", "GBP:x", "GB:2", "GBP:999"} {
+		if _, err := bootstrap.LoadConfig(env(with(map[string]string{"KWEGO_PAYOUT_CURRENCIES": bad}))); err == nil {
+			t.Errorf("%q must be refused", bad)
+		}
 	}
 }

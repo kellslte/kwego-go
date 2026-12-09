@@ -114,7 +114,7 @@ func (Reference) ParseEvent(body []byte) (app.ProviderEvent, error) {
 		if e.ID == "" {
 			return app.ProviderEvent{}, ErrBadEvent // settlement without the provider's own id is not proof
 		}
-		return app.ProviderEvent{ClaimKey: e.Reference, Settled: true, Reference: e.ID}, nil
+		return app.ProviderEvent{ClaimKey: e.Reference, Settled: true, Reference: e.ID, StrictRef: true}, nil // Reference: one id everywhere
 	case "failed":
 		return app.ProviderEvent{ClaimKey: e.Reference, Code: cleanCode(e.Code, "provider_failed")}, nil
 	case "pending", "processing":

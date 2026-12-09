@@ -52,6 +52,9 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if err := payout.Ready(ctx); err != nil {
+		return err // refuse to run sweeps against a ledger that cannot take returns or fees; run cmd/provision
+	}
 	reg := metrics.New()
 
 	mux := http.NewServeMux()

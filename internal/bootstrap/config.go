@@ -6,8 +6,10 @@ package bootstrap
 import (
 	"errors"
 	"fmt"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,6 +41,7 @@ type Config struct {
 	APIAddr     string
 	MetricsAddr string
 	Providers   []ProviderConfig
+	Currencies  []money.Currency // currencies payouts run in; their platform accounts are provisioned and checked
 	SweepEvery  time.Duration
 	AuditEvery  time.Duration
 	AuditWindow time.Duration
@@ -54,6 +57,7 @@ const minSecret = 16
 //	KWEGO_SWEEP_EVERY             payout sweep period           (default 15s, minimum 1s)
 //	KWEGO_AUDIT_EVERY             ledger audit period           (default 1h, minimum 1m)
 //	KWEGO_AUDIT_WINDOW            how far back an audit looks   (default 48h)
+//	KWEGO_PAYOUT_CURRENCIES       CODE:EXPONENT list, e.g. GBP:2,NGN:2 (required with a provider)
 //	KWEGO_PROVIDERS               comma list of enabled providers, from the catalog
 //	KWEGO_PROVIDER_<NAME>_BASE_URL, _KEY_ID, _SECRET, _WEBHOOK_SECRETS (comma list), _ALLOW_INSECURE
 func LoadConfig(env func(string) string) (Config, error) {
@@ -77,6 +81,18 @@ func LoadConfig(env func(string) string) (Config, error) {
 	}
 	if c.AuditWindow, err = duration(env, "KWEGO_AUDIT_WINDOW", 48*time.Hour, time.Hour); err != nil {
 		return Config{}, err
+	}
+	for _, spec := range split(env("KWEGO_PAYOUT_CURRENCIES")) {
+		code, exp, ok := strings.Cut(spec, ":")
+		e, perr := strconv.ParseUint(exp, 10, 8)
+		if !ok || perr != nil {
+			return Config{}, errors.New("KWEGO_PAYOUT_CURRENCIES: use CODE:EXPONENT pairs, for example GBP:2,NGN:2")
+		}
+		cur, cerr := money.NewCurrency(strings.ToUpper(code), uint8(e))
+		if cerr != nil {
+			return Config{}, fmt.Errorf("KWEGO_PAYOUT_CURRENCIES: %w", cerr)
+		}
+		c.Currencies = append(c.Currencies, cur)
 	}
 	for _, name := range split(env("KWEGO_PROVIDERS")) {
 		if _, ok := catalog[name]; !ok {
@@ -106,6 +122,9 @@ func LoadConfig(env func(string) string) (Config, error) {
 			}
 		}
 		c.Providers = append(c.Providers, p)
+	}
+	if len(c.Providers) > 0 && len(c.Currencies) == 0 {
+		return Config{}, errors.New("KWEGO_PAYOUT_CURRENCIES is required when a provider is enabled (its platform accounts are checked at start)")
 	}
 	return c, nil
 }

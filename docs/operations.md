@@ -27,4 +27,10 @@ Other series: `payout_sweep_progress_total{step}`, `payout_audit_checked`, `job_
 
 ## Provisioning before the first payout
 
-Release and settle need two system accounts per currency that no migration creates yet: the suspense account (label `payout_returns`) and fee revenue. Without them a frozen-wallet return or a payout with a fee fails with "account not found" on every sweep (visible only as `payout_sweep_errors_total`). Create them through the ledger before enabling a provider. A startup check for them is future work.
+Set `KWEGO_PAYOUT_CURRENCIES` (for example `GBP:2,NGN:2`; required when a provider is enabled) and run `make migrate` then `make provision` (`cmd/provision`). It opens, idempotently, the platform accounts payouts need per currency: in-flight, suspense (`payout_returns`), fee revenue, and one clearing account per enabled provider. Run it again whenever a currency or provider is added.
+
+The worker refuses to start, and the API's `/readyz` returns 503, while any of those accounts is missing: an enabled provider is not ready until its accounts exist.
+
+## Webhook reference rule
+
+A dialect may set `ProviderEvent.StrictRef` when the provider's webhook id is the same id it returned at acceptance. A settlement naming a different id is then held as a conflict (202, logged) instead of settling. Leave it off unless the provider's documentation confirms the ids are the same everywhere.

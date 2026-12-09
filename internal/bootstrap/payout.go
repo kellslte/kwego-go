@@ -20,6 +20,7 @@ import (
 	"github.com/kwegofx/kwegofx/internal/platform/id"
 	"github.com/kwegofx/kwegofx/internal/platform/jobs"
 	"github.com/kwegofx/kwegofx/internal/platform/metrics"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 // Ports are the payout context's inputs that belong to contexts which do not exist
@@ -35,6 +36,22 @@ type Ports struct {
 type Payout struct {
 	Service  *app.Service
 	Webhooks *webhook.Handler
+
+	ledger     *ledger.Adapter
+	currencies []money.Currency
+	providers  []string
+}
+
+// Provision opens the platform ledger accounts the enabled providers and currencies need.
+// Idempotent; run it from cmd/provision before enabling a provider.
+func (p *Payout) Provision(ctx context.Context) error {
+	return p.ledger.Provision(ctx, p.currencies, p.providers)
+}
+
+// Ready fails closed when a required platform account is missing: an enabled provider is
+// not operationally ready until its accounts exist.
+func (p *Payout) Ready(ctx context.Context) error {
+	return p.ledger.Check(ctx, p.currencies, p.providers)
 }
 
 // errNotWired is deliberately NOT one of the definitive refusals (ErrNotEligible,
@@ -64,7 +81,7 @@ func (p providers) For(name string) (app.PayoutProvider, error) {
 
 // BuildPayout wires the payout context onto a connection pool.
 func BuildPayout(pool *pgxpool.Pool, cfg Config, ports Ports, log *slog.Logger, clk clock.Clock) (*Payout, error) {
-	reg, endpoints := providers{}, map[string]webhook.Endpoint{}
+	reg, endpoints, names := providers{}, map[string]webhook.Endpoint{}, []string(nil)
 	for _, pc := range cfg.Providers {
 		entry, ok := catalog[pc.Name]
 		if !ok {
@@ -78,6 +95,7 @@ func BuildPayout(pool *pgxpool.Pool, cfg Config, ports Ports, log *slog.Logger, 
 			return nil, fmt.Errorf("provider %s: %w", pc.Name, err)
 		}
 		reg[pc.Name] = client
+		names = append(names, pc.Name)
 		endpoints[pc.Name] = webhook.Endpoint{
 			Verifier: httpprovider.WebhookVerifier{Secrets: pc.WebhookSecrets, Clock: clk},
 			Dialect:  entry.Events,
@@ -96,9 +114,10 @@ func BuildPayout(pool *pgxpool.Pool, cfg Config, ports Ports, log *slog.Logger, 
 	if len(missing) > 0 {
 		log.Warn("payout ports not wired: new payouts and submissions fail closed; existing payouts still heal", "ports", missing)
 	}
+	led := ledger.New(ledgerapp.NewService(ledgerpg.NewStore(pool), id.V7{}))
 	svc := app.NewService(app.Deps{
 		Repo:        postgres.NewRepository(pool),
-		Ledger:      ledger.New(ledgerapp.NewService(ledgerpg.NewStore(pool), id.V7{})),
+		Ledger:      led,
 		Providers:   reg,
 		Resolutions: postgres.NewResolutions(pool),
 		Quotes:      ports.Quotes, Beneficiary: ports.Beneficiaries, Eligibility: ports.Eligibility,
@@ -107,6 +126,7 @@ func BuildPayout(pool *pgxpool.Pool, cfg Config, ports Ports, log *slog.Logger, 
 	return &Payout{
 		Service:  svc,
 		Webhooks: &webhook.Handler{Endpoints: endpoints, Svc: svc, Log: log},
+		ledger:   led, currencies: cfg.Currencies, providers: names,
 	}, nil
 }
 

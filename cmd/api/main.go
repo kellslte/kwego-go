@@ -52,7 +52,9 @@ func run(log *slog.Logger) error {
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		c, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		if err := pool.Ping(c); err != nil {
+		// Ready needs the database and the platform ledger accounts: an enabled provider with
+		// missing accounts is not operationally ready (fails closed).
+		if err := pool.Ping(c); err != nil || payout.Ready(c) != nil {
 			problem.Write(w, problem.New("not_ready", http.StatusServiceUnavailable, "The service is not ready"))
 			return
 		}

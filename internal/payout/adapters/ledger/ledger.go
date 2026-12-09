@@ -263,3 +263,61 @@ func sameLegs(got, want []ledgerapp.Leg) bool {
 	}
 	return true
 }
+
+// accountSpec is a platform-owned account a payout needs.
+type accountSpec struct {
+	kind  ledgerapp.AccountKind
+	label string
+}
+
+// required lists the platform accounts that payouts in one currency touch.
+// plan() looks the same ones up, so this is the single list to keep in step with it.
+func required(providers []string) []accountSpec {
+	specs := []accountSpec{
+		{ledgerapp.PayoutInFlight, ""},
+		{ledgerapp.Suspense, suspenseLabel},
+		{ledgerapp.FeeRevenue, ""},
+	}
+	for _, p := range providers {
+		specs = append(specs, accountSpec{ledgerapp.ProviderClearing, p})
+	}
+	return specs
+}
+
+// Provision opens, if they are missing, the platform accounts that payouts need for each
+// currency and provider. It is idempotent and safe to run concurrently or repeatedly.
+// Floors are zero: these accounts hold what the platform owes or is owed in flight and
+// must never go negative.
+func (a *Adapter) Provision(ctx context.Context, currencies []money.Currency, providers []string) error {
+	for _, c := range currencies {
+		for _, sp := range required(providers) {
+			_, err := a.svc.FindAccount(ctx, nil, sp.kind, c.Code(), sp.label)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, ledgerapp.ErrAccountNotFound) {
+				return fmt.Errorf("%s account: %w", sp.kind, err)
+			}
+			if _, oerr := a.svc.OpenAccount(ctx, nil, sp.kind, c, sp.label, 0); oerr != nil {
+				// A concurrent provisioner may have won the unique index: that is success.
+				if _, ferr := a.svc.FindAccount(ctx, nil, sp.kind, c.Code(), sp.label); ferr != nil {
+					return fmt.Errorf("open %s account: %w", sp.kind, oerr)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Check fails closed if any required platform account is missing. It changes nothing.
+// Readiness uses it: without these accounts a frozen-wallet return or a fee fails on every sweep.
+func (a *Adapter) Check(ctx context.Context, currencies []money.Currency, providers []string) error {
+	for _, c := range currencies {
+		for _, sp := range required(providers) {
+			if _, err := a.svc.FindAccount(ctx, nil, sp.kind, c.Code(), sp.label); err != nil {
+				return fmt.Errorf("missing platform account %s/%q for %s: %w (run cmd/provision)", sp.kind, sp.label, c.Code(), err)
+			}
+		}
+	}
+	return nil
+}

@@ -64,10 +64,7 @@ func TestEndToEndPayoutThroughRealPieces(t *testing.T) {
 		return a
 	}
 	wallet := open(&party, ledgerapp.CustomerWallet, "", 0)
-	open(nil, ledgerapp.PayoutInFlight, "", 0)
-	clearing := open(nil, ledgerapp.ProviderClearing, "reference", 0)
-	fees := open(nil, ledgerapp.FeeRevenue, "", 0)
-	open(nil, ledgerapp.Suspense, "payout_returns", 0)
+	// The platform accounts are NOT opened here: bootstrap provisions them, and refuses readiness until then.
 	src := open(nil, ledgerapp.EquityOpening, "", -1<<60)
 	if _, _, err := lsvc.PostJournal(ctx, ledgerapp.PostJournal{Key: "seed", Kind: "seed", RefType: "seed", RefID: ids.New(),
 		Legs: []ledgerapp.Leg{{Account: src, Amount: money.New(-10_000, gbp)}, {Account: wallet, Amount: money.New(10_000, gbp)}}}); err != nil {
@@ -82,7 +79,7 @@ func TestEndToEndPayoutThroughRealPieces(t *testing.T) {
 	}
 
 	cfg, err := bootstrap.LoadConfig(env(map[string]string{
-		"KWEGO_DATABASE_URL": "unused-in-this-test", "KWEGO_PROVIDERS": "reference",
+		"KWEGO_DATABASE_URL": "unused-in-this-test", "KWEGO_PROVIDERS": "reference", "KWEGO_PAYOUT_CURRENCIES": "GBP:2",
 		"KWEGO_PROVIDER_REFERENCE_BASE_URL": srv.URL, "KWEGO_PROVIDER_REFERENCE_KEY_ID": "kwego",
 		"KWEGO_PROVIDER_REFERENCE_SECRET": string(apiKey), "KWEGO_PROVIDER_REFERENCE_WEBHOOK_SECRETS": string(hook),
 		"KWEGO_PROVIDER_REFERENCE_ALLOW_INSECURE": "true",
@@ -96,6 +93,25 @@ func TestEndToEndPayoutThroughRealPieces(t *testing.T) {
 		Provider: "reference", ExpiresAt: now.Add(10 * time.Minute)}
 	payout, err := bootstrap.BuildPayout(pool, cfg, bootstrap.Ports{Quotes: quotes{quote}, Beneficiaries: bens{ben}, Eligibility: allow{}},
 		slog.New(slog.DiscardHandler), clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := payout.Ready(ctx); err == nil {
+		t.Fatal("an enabled provider with no platform accounts must not be ready")
+	}
+	for i := 0; i < 2; i++ { // idempotent: a second run opens nothing and fails nothing
+		if err := payout.Provision(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := payout.Ready(ctx); err != nil {
+		t.Fatal(err)
+	}
+	clearing, err := lsvc.FindAccount(ctx, nil, ledgerapp.ProviderClearing, "GBP", "reference")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fees, err := lsvc.FindAccount(ctx, nil, ledgerapp.FeeRevenue, "GBP", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +142,15 @@ func TestEndToEndPayoutThroughRealPieces(t *testing.T) {
 		mux.ServeHTTP(w, r)
 		return w.Code
 	}
-	paid := `{"reference":"` + p.ClaimKey + `","status":"paid","id":"po_1"}`
+	accepted, err := postgres.NewRepository(pool).Get(ctx, p.ID)
+	if err != nil || accepted.ProviderRef == "" {
+		t.Fatalf("%v", err)
+	}
+	paid := `{"reference":"` + p.ClaimKey + `","status":"paid","id":"` + accepted.ProviderRef + `"}`
+	// A signed settlement naming a different provider id contradicts the acceptance: held for a human.
+	if code := webhook("reference", hook, `{"reference":"`+p.ClaimKey+`","status":"paid","id":"someone-elses"}`); code != 202 {
+		t.Fatalf("mismatched reference: %d", code)
+	}
 
 	// A forged event changes nothing.
 	if code := webhook("reference", []byte("not-the-webhook-secret-123"), paid); code != 401 {
@@ -190,7 +214,7 @@ func TestUnwiredQuotesNeverRejectAnExistingPayout(t *testing.T) {
 	ctx := context.Background()
 	pool := pgtest.New(t)
 	cfg, err := bootstrap.LoadConfig(env(map[string]string{
-		"KWEGO_DATABASE_URL": "x", "KWEGO_PROVIDERS": "reference",
+		"KWEGO_DATABASE_URL": "x", "KWEGO_PROVIDERS": "reference", "KWEGO_PAYOUT_CURRENCIES": "GBP:2",
 		"KWEGO_PROVIDER_REFERENCE_BASE_URL": "http://127.0.0.1:1", "KWEGO_PROVIDER_REFERENCE_KEY_ID": "k",
 		"KWEGO_PROVIDER_REFERENCE_SECRET": "0123456789abcdef", "KWEGO_PROVIDER_REFERENCE_WEBHOOK_SECRETS": "0123456789abcdef", // gitleaks:allow (dummy test secrets)
 		"KWEGO_PROVIDER_REFERENCE_ALLOW_INSECURE": "true",

@@ -355,3 +355,21 @@ func TestLoserOfARaceFinishesTheJournalAndEndsApplied(t *testing.T) {
 	}
 	e.wantMoney(funded-520, 0, 520)
 }
+
+// A provider whose ids are stable (StrictRef) must not settle a payout under a different id.
+func TestStrictReferenceMismatchIsAConflictButLaxIsNot(t *testing.T) {
+	e := newEnv(t)
+	p := e.reserved(600)
+	_ = e.svc.SubmitPayout(ctx, p.ID)
+	e.wantState(p.ID, domain.Submitted)
+	err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true, Reference: "other-id", StrictRef: true})
+	if !errors.Is(err, app.ErrConflictingOutcome) {
+		t.Fatalf("%v", err)
+	}
+	e.wantState(p.ID, domain.Submitted)
+	// Without the flag (a provider that uses different ids in different places) it settles.
+	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true, Reference: "other-id"}); err != nil {
+		t.Fatal(err)
+	}
+	e.wantState(p.ID, domain.Settled)
+}
