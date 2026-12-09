@@ -1,0 +1,379 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"log/slog"
+	"time"
+
+	"github.com/kwegofx/kwegofx/internal/identity/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/clock"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+)
+
+type Deps struct {
+	Store    Store
+	Hasher   PasswordHasher
+	Secrets  Secrets
+	Notifier Notifier
+	Clock    clock.Clock
+	IDs      id.Generator
+	Log      *slog.Logger
+}
+
+type Service struct {
+	d Deps
+	// dummy is a real hash we verify against when an account does not exist or is locked,
+	// so those paths cost the same as a wrong password and timing reveals nothing.
+	dummy string
+}
+
+func NewService(d Deps) (*Service, error) {
+	h, err := d.Hasher.Hash("not-a-real-password-just-for-timing")
+	if err != nil {
+		return nil, err
+	}
+	return &Service{d: d, dummy: h}, nil
+}
+
+func hashToken(s string) []byte { h := sha256.Sum256([]byte(s)); return h[:] }
+
+func codeMatches(stored []byte, code string) bool {
+	return subtle.ConstantTimeCompare(stored, hashToken(code)) == 1
+}
+
+// Register creates a pending customer account and mails a verification code. There is NO
+// password yet: the person who proves they own the inbox chooses it at VerifyEmail, so
+// nobody can register someone else's address and keep a password on it. It answers the same
+// way whether or not the email is already registered (the existing owner is told by message
+// instead). Agent and merchant roles are never self-assigned: they are granted later through
+// an approved step.
+func (s *Service) Register(ctx context.Context, email string) error {
+	e, err := domain.NormalizeEmail(email)
+	if err != nil {
+		return err
+	}
+	now := s.d.Clock.Now()
+	p, err := domain.NewParty(s.d.IDs.New(), e, []domain.Role{domain.RoleCustomer}, now)
+	if err != nil {
+		return err
+	}
+	// A placeholder nobody knows keeps the credential row valid until VerifyEmail sets the real
+	// password. It is hashed on both paths so a new and an existing address cost the same.
+	hash, err := s.d.Hasher.Hash(s.d.Secrets.Token())
+	if err != nil {
+		return err
+	}
+	code := s.d.Secrets.Code()
+	ch := domain.NewChallenge(s.d.IDs.New(), p.ID, domain.PurposeEmail, e, hashToken(code), now)
+	err = s.d.Store.InsertParty(ctx, p, domain.Credential{Party: p.ID, Hash: hash}, ch)
+	if errors.Is(err, ErrEmailTaken) {
+		// An address that registered but never verified gets a fresh code (so its real owner can
+		// finish); a verified one gets a notice. The caller cannot tell the cases apart.
+		if cur, gerr := s.d.Store.GetPartyByEmail(ctx, e); gerr == nil && !cur.EmailVerified() && cur.Status != domain.Closed {
+			if ierr := s.issue(ctx, cur.ID, domain.PurposeEmail, e); ierr != nil && !errors.Is(ierr, ErrThrottled) {
+				s.d.Log.Warn("register: could not re-issue a code", "party", cur.ID, "err", ierr)
+			}
+			return nil
+		}
+		return s.d.Notifier.SendAccountExists(ctx, e)
+	}
+	if err != nil {
+		return err
+	}
+	return s.d.Notifier.SendCode(ctx, e, domain.PurposeEmail, code)
+}
+
+// ResendEmailCode issues a fresh code to an unverified account. It always returns nil for a
+// valid address and never reports a send failure, so it cannot be used to learn which
+// addresses have an unverified account. Residual: response time still differs a little;
+// sending will move to the outbox (asynchronous) when the notification context exists.
+func (s *Service) ResendEmailCode(ctx context.Context, email string) error {
+	e, err := domain.NormalizeEmail(email)
+	if err != nil {
+		return err
+	}
+	p, err := s.d.Store.GetPartyByEmail(ctx, e)
+	if err != nil || p.EmailVerified() || p.Status == domain.Closed {
+		return nil
+	}
+	if err := s.issue(ctx, p.ID, domain.PurposeEmail, e); err != nil && !errors.Is(err, ErrThrottled) {
+		s.d.Log.Warn("resend email code failed", "party", p.ID, "err", err)
+	}
+	return nil
+}
+
+// issue sends a fresh code. Within ResendEvery of the previous one for the same party and purpose
+// (whatever the target) it refuses with ErrThrottled, so neither an inbox nor a phone can be
+// flooded from one account. While the previous code is still live the attempt count carries
+// over, so a resend never resets the guessing budget. If the send fails the previous code is
+// restored: a mail outage must not cost the user the code they already had.
+func (s *Service) issue(ctx context.Context, party id.ID, purpose domain.Purpose, to string) error {
+	now := s.d.Clock.Now()
+	code := s.d.Secrets.Code()
+	var ch domain.Challenge
+	prev, err := s.d.Store.LiveChallenge(ctx, party, purpose)
+	havePrev := err == nil
+	switch {
+	case havePrev:
+		if now.Before(prev.IssuedAt().Add(domain.ResendEvery)) {
+			return ErrThrottled
+		}
+		ch = prev.Successor(s.d.IDs.New(), to, hashToken(code), now)
+	case errors.Is(err, ErrNotFound):
+		ch = domain.NewChallenge(s.d.IDs.New(), party, purpose, to, hashToken(code), now)
+	default:
+		return err
+	}
+	if err := s.d.Store.PutChallenge(ctx, ch); err != nil {
+		return err
+	}
+	if err := s.d.Notifier.SendCode(ctx, to, purpose, code); err != nil {
+		if havePrev {
+			if rerr := s.d.Store.PutChallenge(ctx, prev); rerr != nil {
+				s.d.Log.Error("could not restore the previous code after a failed send", "party", party, "err", rerr)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// attempt checks a code against the party's live challenge, counting the attempt first.
+func (s *Service) attempt(ctx context.Context, party id.ID, purpose domain.Purpose, target, code string) error {
+	ch, err := s.d.Store.LiveChallenge(ctx, party, purpose)
+	if err != nil || ch.Target != target { // a changed address voids the old code
+		return ErrVerificationFailed
+	}
+	next, aerr := ch.Attempt(codeMatches(ch.CodeHash, code), s.d.Clock.Now())
+	if next.Version == ch.Version && aerr != nil && next.Attempts == ch.Attempts {
+		return ErrVerificationFailed // spent or expired: nothing to record
+	}
+	if serr := s.d.Store.SaveChallenge(ctx, ch, next); serr != nil {
+		return ErrVerificationFailed // a racing attempt: fail closed rather than double-spend
+	}
+	if aerr != nil {
+		return ErrVerificationFailed
+	}
+	return nil
+}
+
+// VerifyEmail proves control of the inbox, sets the password the owner chose and activates
+// the account. The password policy is checked first and does not depend on the account, and every
+// way of not proving the code (unknown, verified, closed, wrong, expired, spent) is the same
+// error after the same amount of hashing, so the call cannot be used to find registered
+// addresses. A weak password does not burn a valid code.
+func (s *Service) VerifyEmail(ctx context.Context, email, code, password string) error {
+	e, nerr := domain.NormalizeEmail(email)
+	if perr := domain.CheckPassword(password, e); perr != nil {
+		return perr
+	}
+	fail := func() error {
+		s.d.Hasher.Verify(password, s.dummy) // every failure costs one hash
+		return ErrVerificationFailed
+	}
+	if nerr != nil {
+		return fail()
+	}
+	p, err := s.d.Store.GetPartyByEmail(ctx, e)
+	if err != nil || p.EmailVerified() || p.Status == domain.Closed {
+		return fail()
+	}
+	if err := s.attempt(ctx, p.ID, domain.PurposeEmail, e, code); err != nil {
+		return fail()
+	}
+	hash, err := s.d.Hasher.Hash(password)
+	if err != nil {
+		return err
+	}
+	// Unconditional: the code is spent, so the write must not lose a race to a stranger's failed login.
+	if err := s.d.Store.SetPassword(ctx, p.ID, hash); err != nil {
+		return err
+	}
+	return s.saveParty(ctx, p.ID, func(c domain.Party) (domain.Party, error) { return c.VerifyEmail(s.d.Clock.Now()) })
+}
+
+// StartPhoneVerification records the number and sends a code to it. The caller is an
+// authenticated party acting on itself.
+func (s *Service) StartPhoneVerification(ctx context.Context, party id.ID, phone string) error {
+	n, err := domain.NormalizePhone(phone)
+	if err != nil {
+		return err
+	}
+	if err := s.saveParty(ctx, party, func(c domain.Party) (domain.Party, error) { return c.SetPhone(n) }); err != nil {
+		return err
+	}
+	return s.issue(ctx, party, domain.PurposePhone, n)
+}
+
+func (s *Service) VerifyPhone(ctx context.Context, party id.ID, code string) error {
+	p, err := s.d.Store.GetParty(ctx, party)
+	if err != nil {
+		return ErrVerificationFailed
+	}
+	if p.Phone == "" {
+		return ErrPhoneNotSet
+	}
+	if err := s.attempt(ctx, party, domain.PurposePhone, p.Phone, code); err != nil {
+		return err
+	}
+	err = s.saveParty(ctx, party, func(c domain.Party) (domain.Party, error) { return c.VerifyPhone(s.d.Clock.Now()) })
+	if errors.Is(err, ErrPhoneTaken) {
+		return ErrVerificationFailed // do not reveal that the number is verified on another account
+	}
+	return err
+}
+
+const maxAttempts = 3
+
+func (s *Service) saveParty(ctx context.Context, party id.ID, fn func(domain.Party) (domain.Party, error)) error {
+	for i := 0; i < maxAttempts; i++ {
+		cur, err := s.d.Store.GetParty(ctx, party)
+		if err != nil {
+			return err
+		}
+		next, err := fn(cur)
+		if err != nil {
+			return err
+		}
+		if err := s.d.Store.SaveParty(ctx, cur, next); err != nil {
+			if errors.Is(err, ErrConcurrentUpdate) {
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return ErrConcurrentUpdate
+}
+
+// Login checks the password and opens a session. Unknown email, wrong password and a
+// locked account all answer ErrInvalidCredentials after the same amount of hashing.
+func (s *Service) Login(ctx context.Context, email, password, device string) (Tokens, error) {
+	e, err := domain.NormalizeEmail(email)
+	if err != nil || len(password) > domain.MaxPassword*4 { // bound the work a caller can request
+		s.d.Hasher.Verify("x", s.dummy)
+		return Tokens{}, ErrInvalidCredentials
+	}
+	now := s.d.Clock.Now()
+	p, err := s.d.Store.GetPartyByEmail(ctx, e)
+	if err != nil {
+		s.d.Hasher.Verify(password, s.dummy)
+		return Tokens{}, ErrInvalidCredentials
+	}
+	cred, err := s.d.Store.GetCredential(ctx, p.ID)
+	if err != nil {
+		s.d.Hasher.Verify(password, s.dummy)
+		return Tokens{}, ErrInvalidCredentials
+	}
+	if cred.Locked(now) {
+		s.d.Hasher.Verify(password, s.dummy)
+		return Tokens{}, ErrInvalidCredentials
+	}
+	ok, rehash := s.d.Hasher.Verify(password, cred.Hash)
+	if !ok {
+		if err := s.d.Store.RecordLoginFailure(ctx, p.ID, now); err != nil {
+			s.d.Log.Error("could not record a failed login", "party", p.ID, "err", err) // lockout depends on this
+		}
+		return Tokens{}, ErrInvalidCredentials
+	}
+	// Guesses that were already hashing when the account locked must not succeed late.
+	if fresh, ferr := s.d.Store.GetCredential(ctx, p.ID); ferr != nil || fresh.Locked(s.d.Clock.Now()) {
+		return Tokens{}, ErrInvalidCredentials
+	}
+	next := cred.RecordSuccess()
+	if rehash {
+		if h, herr := s.d.Hasher.Hash(password); herr == nil {
+			next = next.WithHash(h)
+		}
+	}
+	if next.Failed != cred.Failed || next.LockedUntil != cred.LockedUntil || next.Hash != cred.Hash {
+		if err := s.d.Store.SaveCredential(ctx, cred, next); err != nil && !errors.Is(err, ErrConcurrentUpdate) {
+			s.d.Log.Error("could not update the credential after login", "party", p.ID, "err", err)
+		}
+	}
+	if !p.CanSignIn() {
+		return Tokens{}, ErrAccountNotActive // they proved the password, so this reveals nothing new
+	}
+	return s.open(ctx, p.ID, device, now)
+}
+
+func (s *Service) open(ctx context.Context, party id.ID, device string, now time.Time) (Tokens, error) {
+	access, refresh := s.d.Secrets.Token(), s.d.Secrets.Token()
+	sess := domain.NewSession(s.d.IDs.New(), party, hashToken(access), hashToken(refresh), device, now)
+	if err := s.d.Store.InsertSession(ctx, sess); err != nil {
+		return Tokens{}, err
+	}
+	return Tokens{Party: party, Access: access, AccessExpires: sess.AccessExpires, Refresh: refresh, RefreshExpires: sess.RefreshExpires}, nil
+}
+
+// Refresh exchanges a refresh token for a new pair. The old refresh token stops working.
+// Presenting one that was already exchanged means it leaked: the session is revoked.
+// There is no grace window, so a client must not send two refreshes at once.
+func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
+	now := s.d.Clock.Now()
+	sess, reused, err := s.d.Store.SessionByRefresh(ctx, hashToken(refresh))
+	if err != nil {
+		return Tokens{}, ErrSessionInvalid
+	}
+	if reused {
+		if err := s.d.Store.RevokeSession(ctx, sess.ID, now); err != nil {
+			return Tokens{}, err // fail loudly: a stolen token must not be left alive
+		}
+		s.d.Log.Warn("refresh token reuse: session revoked", "session", sess.ID, "party", sess.Party)
+		return Tokens{}, ErrSessionInvalid
+	}
+	p, err := s.d.Store.GetParty(ctx, sess.Party)
+	if err != nil || !p.CanSignIn() {
+		return Tokens{}, ErrSessionInvalid
+	}
+	access, newRefresh := s.d.Secrets.Token(), s.d.Secrets.Token()
+	next, err := sess.Rotate(hashToken(access), hashToken(newRefresh), now)
+	if err != nil {
+		return Tokens{}, ErrSessionInvalid
+	}
+	if err := s.d.Store.SaveSession(ctx, sess, next); err != nil {
+		return Tokens{}, ErrSessionInvalid // lost a race on the same token: only one caller gets the new pair
+	}
+	return Tokens{Party: sess.Party, Access: access, AccessExpires: next.AccessExpires, Refresh: newRefresh, RefreshExpires: next.RefreshExpires}, nil
+}
+
+// Logout ends the session an access token belongs to. It is idempotent and wins over a
+// racing refresh (the revoke is unconditional).
+func (s *Service) Logout(ctx context.Context, access string) error {
+	sess, err := s.d.Store.SessionByAccess(ctx, hashToken(access))
+	if err != nil {
+		return nil
+	}
+	return s.d.Store.RevokeSession(ctx, sess.ID, s.d.Clock.Now())
+}
+
+// Authenticate resolves an access token to a principal. Anything wrong is ErrSessionInvalid.
+func (s *Service) Authenticate(ctx context.Context, access string) (Principal, error) {
+	sess, err := s.d.Store.SessionByAccess(ctx, hashToken(access))
+	if err != nil || !sess.AccessValid(s.d.Clock.Now()) {
+		return Principal{}, ErrSessionInvalid
+	}
+	p, err := s.d.Store.GetParty(ctx, sess.Party)
+	if err != nil || !p.CanSignIn() {
+		return Principal{}, ErrSessionInvalid
+	}
+	return Principal{Party: p.ID, Session: sess.ID, Roles: p.Roles, EmailVerified: p.EmailVerified(), PhoneVerified: p.PhoneVerified()}, nil
+}
+
+// Suspend blocks a party and ends all its sessions. It performs no authorisation: it is
+// not exposed until staff principals and the four-eyes approval context exist.
+func (s *Service) Suspend(ctx context.Context, party id.ID) error {
+	err := s.saveParty(ctx, party, func(c domain.Party) (domain.Party, error) {
+		if c.Status == domain.Suspended {
+			return c, nil // retrying after a failed revoke must still revoke
+		}
+		return c.Suspend()
+	})
+	if err != nil {
+		return err
+	}
+	return s.d.Store.RevokeSessions(ctx, party, s.d.Clock.Now())
+}
