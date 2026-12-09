@@ -144,7 +144,7 @@ func (s *Store) Post(ctx context.Context, j domain.Journal) (id.ID, bool, error)
 			}
 			if status != "active" {
 				rows.Close()
-				return app.ErrAccountNotActive
+				return app.NotActiveError{Account: aid}
 			}
 		}
 		rows.Close()
@@ -174,15 +174,48 @@ func (s *Store) Post(ctx context.Context, j domain.Journal) (id.ID, bool, error)
 		}
 		return br.Close()
 	})
-	switch {
-	case pgCode(err) == "23514":
-		return id.ID{}, false, app.ErrInsufficientFunds
-	case pgCode(err) == "22003":
-		return id.ID{}, false, money.ErrOverflow
-	case err != nil:
-		return id.ID{}, false, err
+	if err != nil {
+		return id.ID{}, false, mapPostError(err)
 	}
 	return jid, replayed, nil
+}
+
+// mapPostError turns database errors into ledger errors. Only the balance floor
+// means "insufficient funds": other callers make irreversible decisions on that
+// answer, so any other CHECK violation stays an internal error.
+func mapPostError(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		switch {
+		case pe.Code == "23514" && pe.ConstraintName == "balance_above_minimum":
+			return app.ErrInsufficientFunds
+		case pe.Code == "22003":
+			return money.ErrOverflow
+		}
+	}
+	return err
+}
+
+func (s *Store) FindAccount(ctx context.Context, party *id.ID, kind domain.AccountKind, currency, label string) (id.ID, error) {
+	// Two plain predicates, so the unique index on (party_id, kind, currency, label) serves the lookup.
+	q, args := `SELECT id FROM ledger.accounts WHERE party_id IS NULL AND kind = $1 AND currency = $2 AND label = $3`,
+		[]any{string(kind), currency, label}
+	if party != nil {
+		q = `SELECT id FROM ledger.accounts WHERE party_id = $4 AND kind = $1 AND currency = $2 AND label = $3`
+		args = append(args, *party)
+	}
+	var a id.ID
+	err := s.pool.QueryRow(ctx, q, args...).Scan(&a)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return id.ID{}, app.ErrAccountNotFound
+	}
+	return a, err
+}
+
+func (s *Store) JournalExists(ctx context.Context, key string) (bool, error) {
+	var ok bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ledger.journals WHERE idempotency_key = $1)`, key).Scan(&ok)
+	return ok, err
 }
 
 func (s *Store) Balance(ctx context.Context, account id.ID) (money.Money, error) {

@@ -34,7 +34,25 @@ type Store interface {
 	OpenAccount(ctx context.Context, a domain.Account) error
 	Post(ctx context.Context, j domain.Journal) (journalID id.ID, replayed bool, err error)
 	Balance(ctx context.Context, account id.ID) (money.Money, error)
+	FindAccount(ctx context.Context, party *id.ID, kind domain.AccountKind, currency string, label string) (id.ID, error)
+	JournalExists(ctx context.Context, idempotencyKey string) (bool, error)
 }
+
+// Types other contexts need to talk to the ledger. They are aliases so that
+// callers import only this package, never ledger/domain.
+type (
+	Leg         = domain.Leg
+	AccountKind = domain.AccountKind
+)
+
+const (
+	CustomerWallet   = domain.CustomerWallet
+	ProviderClearing = domain.ProviderClearing
+	PayoutInFlight   = domain.PayoutInFlight
+	FeeRevenue       = domain.FeeRevenue
+	Suspense         = domain.Suspense
+	EquityOpening    = domain.EquityOpening
+)
 
 type Service struct {
 	store Store
@@ -59,7 +77,7 @@ type PostJournal struct {
 	Kind    string
 	RefType string
 	RefID   id.ID
-	Legs    []domain.Leg
+	Legs    []Leg
 }
 
 func (s *Service) PostJournal(ctx context.Context, c PostJournal) (journalID id.ID, replayed bool, err error) {
@@ -70,6 +88,27 @@ func (s *Service) PostJournal(ctx context.Context, c PostJournal) (journalID id.
 	return s.store.Post(ctx, j)
 }
 
+// FindAccount resolves an account by owner (nil for platform accounts), kind,
+// currency code and label. It returns ErrAccountNotFound when there is none.
+func (s *Service) FindAccount(ctx context.Context, party *id.ID, kind AccountKind, currency, label string) (id.ID, error) {
+	return s.store.FindAccount(ctx, party, kind, currency, label)
+}
+
+// JournalExists reports whether a journal with this idempotency key was posted.
+func (s *Service) JournalExists(ctx context.Context, idempotencyKey string) (bool, error) {
+	return s.store.JournalExists(ctx, idempotencyKey)
+}
+
 func (s *Service) Balance(ctx context.Context, account id.ID) (money.Money, error) {
 	return s.store.Balance(ctx, account)
 }
+
+// NotActiveError says WHICH account refused the posting, so a caller can tell a
+// customer's frozen wallet from a frozen platform account. It matches
+// ErrAccountNotActive under errors.Is.
+type NotActiveError struct{ Account id.ID }
+
+func (e NotActiveError) Error() string {
+	return ErrAccountNotActive.Error() + ": " + e.Account.String()
+}
+func (e NotActiveError) Is(target error) bool { return target == ErrAccountNotActive }

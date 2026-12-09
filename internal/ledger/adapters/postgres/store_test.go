@@ -299,3 +299,36 @@ func TestDatabaseItselfRefusesBadWrites(t *testing.T) {
 	}
 	_ = jid
 }
+
+func TestFindAccount(t *testing.T) {
+	e := setup(t)
+	p := e.ids.New()
+	w, err := e.svc.OpenAccount(context.Background(), &p, domain.CustomerWallet, gbp, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.svc.FindAccount(context.Background(), &p, app.CustomerWallet, "GBP", "")
+	if err != nil || got != w {
+		t.Fatalf("got %v %v", got, err)
+	}
+	if _, err := e.svc.FindAccount(context.Background(), &p, app.CustomerWallet, "EUR", ""); !errors.Is(err, app.ErrAccountNotFound) {
+		t.Fatalf("want ErrAccountNotFound, got %v", err)
+	}
+	if _, err := e.svc.FindAccount(context.Background(), nil, app.CustomerWallet, "GBP", ""); !errors.Is(err, app.ErrAccountNotFound) {
+		t.Fatalf("another owner's wallet must not match: %v", err)
+	}
+}
+
+func TestJournalExists(t *testing.T) {
+	e := setup(t)
+	src, w := e.source(), e.wallet()
+	if ok, err := e.svc.JournalExists(context.Background(), "k-exists"); err != nil || ok {
+		t.Fatalf("before posting: %v %v", ok, err)
+	}
+	if _, _, err := e.post("k-exists", leg(src, -1), leg(w, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.svc.JournalExists(context.Background(), "k-exists"); err != nil || !ok {
+		t.Fatalf("after posting: %v %v", ok, err)
+	}
+}
