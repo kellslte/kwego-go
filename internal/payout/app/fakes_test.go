@@ -22,6 +22,7 @@ type memRepo struct {
 	lastLimit int                                    // the Limit of the most recent List call
 	failSave  func(n int, after domain.Payout) error // test hook: fail the n-th Save
 	checked   map[id.ID]time.Time
+	staleGet  *domain.Payout // test hook: the next Get returns this old copy once, as a racing reader would see
 }
 
 func newMemRepo() *memRepo {
@@ -59,6 +60,14 @@ func (r *memRepo) find(f func(domain.Payout) bool) (domain.Payout, error) {
 }
 
 func (r *memRepo) Get(_ context.Context, i id.ID) (domain.Payout, error) {
+	r.mu.Lock()
+	if r.staleGet != nil && r.staleGet.ID == i {
+		p := *r.staleGet
+		r.staleGet = nil
+		r.mu.Unlock()
+		return p, nil
+	}
+	r.mu.Unlock()
 	return r.find(func(p domain.Payout) bool { return p.ID == i })
 }
 func (r *memRepo) GetByQuote(_ context.Context, q id.ID) (domain.Payout, error) {
@@ -84,6 +93,18 @@ func (r *memRepo) Save(_ context.Context, before, after domain.Payout) error {
 	after.Version = before.Version + 1
 	r.rows[before.ID] = after
 	return nil
+}
+
+func (r *memRepo) Count(ctx context.Context, f app.ListFilter) (int, error) {
+	r.mu.Lock()
+	keep := r.lastLimit // counting is not a page request; do not disturb what tests assert about List
+	r.mu.Unlock()
+	f.Limit, f.After = 0, nil
+	ps, err := r.List(ctx, f)
+	r.mu.Lock()
+	r.lastLimit = keep
+	r.mu.Unlock()
+	return len(ps), err
 }
 
 func (r *memRepo) List(_ context.Context, f app.ListFilter) ([]domain.Payout, error) {
@@ -394,7 +415,7 @@ func (m *memResolutions) Save(_ context.Context, before, after domain.Resolution
 	return nil
 }
 
-func (m *memResolutions) ByStatus(_ context.Context, st domain.ResolutionStatus, limit int) ([]domain.Resolution, error) {
+func (m *memResolutions) ByStatus(_ context.Context, st domain.ResolutionStatus, after id.ID, limit int) ([]domain.Resolution, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []domain.Resolution
@@ -409,6 +430,14 @@ func (m *memResolutions) ByStatus(_ context.Context, st domain.ResolutionStatus,
 		}
 		return bytes.Compare(out[i].ID[:], out[j].ID[:]) < 0
 	})
+	if after != (id.ID{}) {
+		for k, r := range out {
+			if r.ID == after {
+				out = out[k+1:]
+				break
+			}
+		}
+	}
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}

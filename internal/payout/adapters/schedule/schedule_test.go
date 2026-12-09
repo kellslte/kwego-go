@@ -34,6 +34,10 @@ func (r *repo) GetByClaimKey(context.Context, string) (domain.Payout, error) {
 }
 func (r *repo) Save(context.Context, domain.Payout, domain.Payout) error { return nil }
 func (r *repo) MarkChecked(context.Context, id.ID, time.Time) error      { return nil }
+func (r *repo) Count(ctx context.Context, f app.ListFilter) (int, error) {
+	ps, err := r.List(ctx, f)
+	return len(ps), err
+}
 func (r *repo) List(_ context.Context, f app.ListFilter) ([]domain.Payout, error) {
 	if f.Parked {
 		return r.rows, nil

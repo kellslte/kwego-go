@@ -212,6 +212,13 @@ func Run(t *testing.T, newRepo func(t *testing.T) app.Repository) {
 		if n := count(app.ListFilter{Limit: 3}); n != 3 {
 			t.Errorf("limit: %d", n)
 		}
+		// Count ignores Limit and agrees with List, so alert gauges see the whole backlog.
+		if n, err := r.Count(ctx, app.ListFilter{Limit: 3}); err != nil || n != count(app.ListFilter{}) {
+			t.Errorf("count: %d %v", n, err)
+		}
+		if n, err := r.Count(ctx, app.ListFilter{UpdatedBefore: base.Add(3 * time.Second), States: []domain.State{domain.Requested}}); err != nil || n != 1 {
+			t.Errorf("count with filter: %d %v", n, err)
+		}
 
 		if n := count(app.ListFilter{UpdatedAfter: base.Add(3 * time.Second), States: []domain.State{domain.Requested}}); n != 3 {
 			t.Errorf("updated after: %d", n)

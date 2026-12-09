@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -281,4 +282,76 @@ func TestACancelledPayoutWithAFrozenWalletAlsoParks(t *testing.T) {
 	if cur.State != domain.Released || cur.ReturnRoute != domain.Parked || e.led.suspense != 500 {
 		t.Fatalf("%+v suspense=%d", cur, e.led.suspense)
 	}
+}
+
+// Approver and sweeper race on the same approved resolution: one settlement, one journal, status applied.
+func TestConcurrentApplyOfOneResolutionSettlesOnce(t *testing.T) {
+	e := newEnv(t)
+	p := e.uncertain(500)
+	r, _ := e.svc.RequestResolution(ctx, e.staff(app.RolePayoutOps), p.ID, domain.ResolveSettled, "r", "e")
+	e.led.failOnce["settle"] = errBoom // leave it approved but state-changed, so several callers pile on
+	_, _ = e.svc.DecideResolution(ctx, e.staff(app.RolePayoutApprover), r.ID, true)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := e.svc.ApplyResolution(ctx, r.ID); err != nil && !errors.Is(err, app.ErrNotResolvable) {
+				t.Errorf("%v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	cur, _ := e.res.Get(ctx, r.ID)
+	if cur.Status != domain.ResolutionApplied {
+		t.Fatalf("a resolution that took effect must end applied, not %s", cur.Status)
+	}
+	e.wantState(p.ID, domain.Settled)
+	e.wantMoney(funded-500, 0, 500)
+}
+
+// Two approvers deciding the same request: exactly one decision is recorded.
+func TestOnlyOneApproverDecidesARequest(t *testing.T) {
+	e := newEnv(t)
+	p := e.uncertain(450)
+	r, _ := e.svc.RequestResolution(ctx, e.staff(app.RolePayoutOps), p.ID, domain.ResolveSettled, "r", "e")
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	won := 0
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(by app.Actor) {
+			defer wg.Done()
+			if _, err := e.svc.DecideResolution(ctx, by, r.ID, true); err == nil {
+				mu.Lock()
+				won++
+				mu.Unlock()
+			}
+		}(e.staff(app.RolePayoutApprover))
+	}
+	wg.Wait()
+	if won != 1 {
+		t.Fatalf("%d approvers succeeded", won)
+	}
+	e.wantMoney(funded-450, 0, 450)
+}
+
+// The loser of a race reads the payout just before the winner changes it. Its conditional update is
+// refused, but the resolution did take effect: it must finish the journal and end applied, not void.
+func TestLoserOfARaceFinishesTheJournalAndEndsApplied(t *testing.T) {
+	e := newEnv(t)
+	p := e.uncertain(520)
+	r, _ := e.svc.RequestResolution(ctx, e.staff(app.RolePayoutOps), p.ID, domain.ResolveSettled, "r", "e")
+	before, _ := e.repo.Get(ctx, p.ID) // the stale view: still uncertain
+	e.led.failOnce["settle"] = errBoom // the winner changed the state, then died before the journal
+	_, _ = e.svc.DecideResolution(ctx, e.staff(app.RolePayoutApprover), r.ID, true)
+	e.wantState(p.ID, domain.Settled)
+	e.repo.staleGet = &before
+	if err := e.svc.ApplyResolution(ctx, r.ID); err != nil {
+		t.Fatalf("%v", err)
+	}
+	if cur, _ := e.res.Get(ctx, r.ID); cur.Status != domain.ResolutionApplied {
+		t.Fatalf("%s", cur.Status)
+	}
+	e.wantMoney(funded-520, 0, 520)
 }

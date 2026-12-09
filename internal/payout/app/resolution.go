@@ -87,10 +87,12 @@ func (s *Service) DecideResolution(ctx context.Context, by Actor, resolution id.
 	if !approve {
 		return decided, nil
 	}
-	if err := s.ApplyResolution(ctx, resolution); err != nil {
-		return decided, err // stays approved; the sweeper retries
+	err = s.ApplyResolution(ctx, resolution)
+	cur, gerr := s.d.Resolutions.Get(ctx, resolution) // report what is recorded, not the stale local copy
+	if gerr != nil {
+		cur = decided
 	}
-	return s.d.Resolutions.Get(ctx, resolution)
+	return cur, err // an error here leaves it approved (the sweeper retries) or void (it no longer applies)
 }
 
 // ApplyResolution carries out an approved resolution. Every step is idempotent, so
@@ -130,9 +132,17 @@ func (s *Service) ApplyResolution(ctx context.Context, resolution id.ID) error {
 		if errors.Is(err, domain.ErrInvalidTransition) {
 			// Close it so it neither retries forever nor blocks a fresh request for the payout.
 			s.d.Log.Warn("approved resolution no longer applies; voided", "resolution", r.ID, "payout", r.Payout)
-			if v, verr := r.MarkVoid(); verr == nil {
-				if serr := s.d.Resolutions.Save(ctx, r, v); serr != nil && !errors.Is(serr, ErrConcurrentUpdate) {
+			v, verr := r.MarkVoid()
+			if verr != nil {
+				return verr
+			}
+			if serr := s.d.Resolutions.Save(ctx, r, v); serr != nil {
+				if !errors.Is(serr, ErrConcurrentUpdate) {
 					return serr
+				}
+				// Someone else closed it first. If they applied it, it took effect.
+				if cur, gerr := s.d.Resolutions.Get(ctx, resolution); gerr == nil && cur.Status == domain.ResolutionApplied {
+					return nil
 				}
 			}
 			return ErrNotResolvable

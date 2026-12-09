@@ -134,7 +134,19 @@ func nullable(s string) *string {
 	return &s
 }
 
-func (r *Repository) List(ctx context.Context, f app.ListFilter) ([]domain.Payout, error) {
+// Count is how many payouts match the filter (Limit and After are ignored). The alert
+// gauges use it so a backlog larger than one sweep pass is still reported in full.
+func (r *Repository) Count(ctx context.Context, f app.ListFilter) (int, error) {
+	f.After = nil
+	where, _, args := filterSQL(f)
+	var n int
+	err := r.pool.QueryRow(ctx, `SELECT count(*)`+from+` WHERE `+where, args()...).Scan(&n)
+	return n, err
+}
+
+// filterSQL builds the WHERE clause for f. It returns the clause, a placeholder-adding function
+// (so callers can append LIMIT) and a getter for the arguments gathered so far.
+func filterSQL(f app.ListFilter) (string, func(any) string, func() []any) {
 	where, args := []string{"TRUE"}, []any{}
 	arg := func(v any) string { args = append(args, v); return "$" + strconv.Itoa(len(args)) }
 	if len(f.States) > 0 {
@@ -162,6 +174,11 @@ func (r *Repository) List(ctx context.Context, f app.ListFilter) ([]domain.Payou
 	if f.After != nil {
 		where = append(where, "(p.updated_at, p.id) > ("+arg(f.After.UpdatedAt)+", "+arg(f.After.ID)+")")
 	}
+	return strings.Join(where, " AND "), arg, func() []any { return args }
+}
+
+func (r *Repository) List(ctx context.Context, f app.ListFilter) ([]domain.Payout, error) {
+	where, arg, args := filterSQL(f)
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 100
@@ -169,8 +186,8 @@ func (r *Repository) List(ctx context.Context, f app.ListFilter) ([]domain.Payou
 	if limit > app.MaxPageSize {
 		limit = app.MaxPageSize
 	}
-	rows, err := r.pool.Query(ctx, `SELECT `+cols+from+` WHERE `+strings.Join(where, " AND ")+
-		` ORDER BY p.updated_at, p.id LIMIT `+arg(limit), args...)
+	rows, err := r.pool.Query(ctx, `SELECT `+cols+from+` WHERE `+where+
+		` ORDER BY p.updated_at, p.id LIMIT `+arg(limit), args()...)
 	if err != nil {
 		return nil, err
 	}

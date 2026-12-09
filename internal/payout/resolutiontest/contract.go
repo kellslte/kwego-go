@@ -123,7 +123,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 			_ = h.Repo.Insert(ctx, r)
 			want = append(want, r.ID)
 		}
-		got, err := h.Repo.ByStatus(ctx, domain.ResolutionOpen, 10)
+		got, err := h.Repo.ByStatus(ctx, domain.ResolutionOpen, id.ID{}, 10)
 		if err != nil || len(got) != 3 {
 			t.Fatalf("%d %v", len(got), err)
 		}
@@ -132,10 +132,13 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 				t.Fatal("not oldest first")
 			}
 		}
-		if got, _ := h.Repo.ByStatus(ctx, domain.ResolutionOpen, 2); len(got) != 2 {
+		if got, _ := h.Repo.ByStatus(ctx, domain.ResolutionOpen, id.ID{}, 2); len(got) != 2 {
 			t.Fatalf("limit ignored: %d", len(got))
 		}
-		if got, _ := h.Repo.ByStatus(ctx, domain.ResolutionApplied, 10); len(got) != 0 {
+		if got, _ := h.Repo.ByStatus(ctx, domain.ResolutionOpen, want[0], 10); len(got) != 2 || got[0].ID != want[1] || got[1].ID != want[2] {
+			t.Fatalf("cursor must continue after the given resolution: %d", len(got))
+		}
+		if got, _ := h.Repo.ByStatus(ctx, domain.ResolutionApplied, id.ID{}, 10); len(got) != 0 {
 			t.Fatal("wrong status returned")
 		}
 	})

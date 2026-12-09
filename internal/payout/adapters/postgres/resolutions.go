@@ -69,12 +69,13 @@ func (s *Resolutions) Save(ctx context.Context, before, after domain.Resolution)
 	return nil
 }
 
-func (s *Resolutions) ByStatus(ctx context.Context, status domain.ResolutionStatus, limit int) ([]domain.Resolution, error) {
+func (s *Resolutions) ByStatus(ctx context.Context, status domain.ResolutionStatus, after id.ID, limit int) ([]domain.Resolution, error) {
 	if limit <= 0 || limit > app.MaxPageSize {
 		limit = app.MaxPageSize
 	}
 	rows, err := s.pool.Query(ctx, `SELECT `+resCols+` FROM payout.resolutions WHERE status = $1
-		ORDER BY requested_at, id LIMIT $2`, string(status), limit)
+		AND ($2::uuid IS NULL OR (requested_at, id) > (SELECT requested_at, id FROM payout.resolutions WHERE id = $2))
+		ORDER BY requested_at, id LIMIT $3`, string(status), nilIfZero(after), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -88,4 +89,11 @@ func (s *Resolutions) ByStatus(ctx context.Context, status domain.ResolutionStat
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func nilIfZero(v id.ID) any {
+	if v == (id.ID{}) {
+		return nil
+	}
+	return v
 }

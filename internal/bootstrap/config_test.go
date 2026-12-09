@@ -87,3 +87,14 @@ func TestInsecureTransportOnlyForLoopback(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+func TestMetricsAddressMustBeLoopbackUnlessOptedIn(t *testing.T) {
+	for _, addr := range []string{":9100", "0.0.0.0:9100", "metrics.internal:9100", "9100"} {
+		if _, err := bootstrap.LoadConfig(env(with(map[string]string{"KWEGO_METRICS_ADDR": addr}))); err == nil {
+			t.Errorf("%q must be refused", addr)
+		}
+	}
+	if _, err := bootstrap.LoadConfig(env(with(map[string]string{"KWEGO_METRICS_ADDR": ":9100", "KWEGO_METRICS_PUBLIC": "true"}))); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -81,6 +82,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	if u.Scheme != "https" && (!cfg.AllowInsecure || u.Scheme != "http") {
 		return nil, errors.New("httpprovider: base URL must be https")
+	}
+	if u.Scheme == "http" && !IsLoopbackHost(u.Hostname()) {
+		return nil, errors.New("httpprovider: plain http is only allowed to a loopback address") // holds here too, not just in config
 	}
 	if cfg.MaxResponse <= 0 {
 		cfg.MaxResponse = 1 << 20
@@ -198,4 +202,11 @@ func (c *Client) do(ctx context.Context, call Call, idempotencyKey string) (int,
 		return 0, nil, errors.New("response too large")
 	}
 	return resp.StatusCode, body, nil
+}
+
+// IsLoopbackHost reports whether host is a loopback IP. A name such as "localhost" is not
+// trusted: it could resolve anywhere.
+func IsLoopbackHost(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

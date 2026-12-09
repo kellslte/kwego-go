@@ -790,37 +790,47 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 	step(ListFilter{States: []domain.State{domain.Submitted}, UpdatedBefore: now.Add(-c.StaleSubmitted), CheckedBefore: backoff}, reconcile, &r.Reconciled)
 	step(ListFilter{States: []domain.State{domain.Uncertain}, CheckedBefore: backoff}, reconcile, &r.Reconciled)
 	// Stuck count covers every uncertain payout past the alert age, looked up or backed off.
-	step(ListFilter{States: []domain.State{domain.Uncertain}, UpdatedBefore: now.Add(-c.AlertUncertain)},
-		func(p domain.Payout) (bool, error) {
-			r.StuckUncertain++
-			s.d.Log.Error("payout stuck uncertain: needs staff reconciliation", "payout", p.ID, "since", p.UpdatedAt)
-			return false, nil
-		}, new(int))
+	// It is a COUNT, not a capped scan, so a backlog larger than one pass is still reported in full.
+	if n, err := s.d.Repo.Count(ctx, ListFilter{States: []domain.State{domain.Uncertain}, UpdatedBefore: now.Add(-c.AlertUncertain)}); err != nil {
+		r.Errors++
+	} else if r.StuckUncertain = n; n > 0 {
+		s.d.Log.Error("payouts stuck uncertain: need staff reconciliation", "count", n)
+	}
 	// Approved staff resolutions whose application was interrupted.
 	if s.d.Resolutions != nil {
-		approved, err := s.d.Resolutions.ByStatus(ctx, domain.ResolutionApproved, c.SweepPageSize)
-		if err != nil {
-			r.Errors++
-		}
-		for _, a := range approved {
-			if err := s.ApplyResolution(ctx, a.ID); err != nil {
-				if errors.Is(err, ErrNotResolvable) || errors.Is(err, ErrWalletUnavailable) {
-					continue // voided, or the wallet is still frozen: stays visible through payout_parked, not as a job failure
-				}
+		// Page with a cursor: resolutions that cannot progress yet (a frozen wallet) must not
+		// crowd out newer ones behind them.
+		var cursor id.ID
+		for seen := 0; seen < c.SweepMaxPerStep; {
+			approved, err := s.d.Resolutions.ByStatus(ctx, domain.ResolutionApproved, cursor, c.SweepPageSize)
+			if err != nil {
 				r.Errors++
-				s.d.Log.Warn("approved resolution could not be applied yet", "resolution", a.ID, "err", err)
-				continue
+				break
 			}
-			r.ResolutionsApplied++
+			for _, a := range approved {
+				seen++
+				cursor = a.ID
+				if err := s.ApplyResolution(ctx, a.ID); err != nil {
+					if errors.Is(err, ErrNotResolvable) || errors.Is(err, ErrWalletUnavailable) {
+						continue // voided, or the wallet is still frozen: stays visible through payout_parked, not as a job failure
+					}
+					r.Errors++
+					s.d.Log.Warn("approved resolution could not be applied yet", "resolution", a.ID, "err", err)
+					continue
+				}
+				r.ResolutionsApplied++
+			}
+			if len(approved) < c.SweepPageSize {
+				break
+			}
 		}
 	}
 	// Customer funds in suspense are safe but not yet the customer's: always visible.
-	step(ListFilter{Parked: true},
-		func(p domain.Payout) (bool, error) {
-			r.Parked++
-			s.d.Log.Error("returned funds still in suspense: needs a staff resolution", "payout", p.ID)
-			return false, nil
-		}, new(int))
+	if n, err := s.d.Repo.Count(ctx, ListFilter{Parked: true}); err != nil {
+		r.Errors++
+	} else if r.Parked = n; n > 0 {
+		s.d.Log.Error("returned funds still in suspense: need a staff resolution", "count", n)
+	}
 	return r
 }
 

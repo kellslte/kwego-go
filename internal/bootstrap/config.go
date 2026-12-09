@@ -62,6 +62,9 @@ func LoadConfig(env func(string) string) (Config, error) {
 		APIAddr:     or(env("KWEGO_ADDR"), "127.0.0.1:8080"),
 		MetricsAddr: or(env("KWEGO_METRICS_ADDR"), "127.0.0.1:9100"),
 	}
+	if host, _, err := net.SplitHostPort(c.MetricsAddr); err != nil || (!httpprovider.IsLoopbackHost(host) && env("KWEGO_METRICS_PUBLIC") != "true") {
+		return Config{}, errors.New("KWEGO_METRICS_ADDR must be a loopback host:port (unauthenticated); set KWEGO_METRICS_PUBLIC=true only behind a trusted network or proxy")
+	}
 	if c.DatabaseURL == "" {
 		return Config{}, errors.New("KWEGO_DATABASE_URL is required")
 	}
@@ -139,9 +142,5 @@ func duration(env func(string) string, key string, def, min time.Duration) (time
 // loopback reports whether the URL points at this machine; plain http is only ever allowed there.
 func loopback(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(u.Hostname()) // a name such as "localhost" is not trusted without resolving it
-	return ip != nil && ip.IsLoopback()
+	return err == nil && httpprovider.IsLoopbackHost(u.Hostname())
 }

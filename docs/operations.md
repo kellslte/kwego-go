@@ -1,6 +1,6 @@
 # Operations
 
-Worker exposes `/metrics` and `/healthz` on `KWEGO_METRICS_ADDR`; the API exposes `/healthz` and `/readyz` (database ping).
+Worker exposes `/metrics` and `/healthz` on `KWEGO_METRICS_ADDR` (loopback only; `/metrics` is unauthenticated, so exposing it needs `KWEGO_METRICS_PUBLIC=true` behind a trusted network or proxy); the API exposes `/healthz` and `/readyz` (database ping).
 
 ## Alerts
 

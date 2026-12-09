@@ -106,6 +106,8 @@ type Repository interface {
 	// bookkeeping for sweep backoff only: no version bump, no state change.
 	MarkChecked(ctx context.Context, payout id.ID, at time.Time) error
 	List(ctx context.Context, f ListFilter) ([]domain.Payout, error)
+	// Count is how many payouts match f, ignoring Limit and After.
+	Count(ctx context.Context, f ListFilter) (int, error)
 }
 
 // ListFilter selects payouts for the sweepers. Zero fields mean "any".
@@ -132,8 +134,9 @@ type ResolutionRepository interface {
 	Insert(ctx context.Context, r domain.Resolution) error
 	Get(ctx context.Context, resolution id.ID) (domain.Resolution, error) // ErrResolutionNotFound
 	Save(ctx context.Context, before, after domain.Resolution) error      // ErrConcurrentUpdate
-	// ByStatus lists up to limit resolutions in a status, oldest first.
-	ByStatus(ctx context.Context, status domain.ResolutionStatus, limit int) ([]domain.Resolution, error)
+	// ByStatus lists up to limit resolutions in a status, oldest first, continuing after the
+	// resolution `after` (zero id = from the start) so a pass can page past rows that cannot progress.
+	ByStatus(ctx context.Context, status domain.ResolutionStatus, after id.ID, limit int) ([]domain.Resolution, error)
 }
 
 // LedgerRef identifies the money movement of one payout.

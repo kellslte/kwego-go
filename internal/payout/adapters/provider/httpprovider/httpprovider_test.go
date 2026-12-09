@@ -170,7 +170,10 @@ func TestConfigurationFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	mut := map[string]func(c *httpprovider.Config){
-		"plain http":       func(c *httpprovider.Config) { c.BaseURL = "http://api.example.com" },
+		"plain http": func(c *httpprovider.Config) { c.BaseURL = "http://api.example.com" },
+		"insecure to a remote host": func(c *httpprovider.Config) {
+			c.BaseURL, c.AllowInsecure = "http://10.0.0.5", true // the loopback rule holds at the client, not only in config
+		},
 		"credentials":      func(c *httpprovider.Config) { c.BaseURL = "https://user:pass@api.example.com" },
 		"query string":     func(c *httpprovider.Config) { c.BaseURL = "https://api.example.com?key=1" },
 		"no host":          func(c *httpprovider.Config) { c.BaseURL = "https:///x" },
