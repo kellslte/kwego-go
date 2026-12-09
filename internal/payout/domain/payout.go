@@ -24,8 +24,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/kwegofx/kwegogo/internal/platform/id"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 type State string
@@ -49,13 +49,23 @@ var (
 	ErrBadPayout         = errors.New("payout: invalid payout")
 )
 
+// ReturnRoute is where the funds of a released or reversed payout went.
+type ReturnRoute string
+
+const (
+	ToWallet         ReturnRoute = ""                  // back in the customer's wallet
+	Parked           ReturnRoute = "suspense"          // held in suspense: the wallet could not take them
+	ReleasedFromHold ReturnRoute = "suspense_released" // staff moved them from suspense to the wallet
+)
+
 // Payout is immutable: use the transition methods, which return a new value.
 type Payout struct {
 	ID          id.ID
 	Party       id.ID
 	Quote       id.ID // one payout per quote, ever (UNIQUE in the database)
 	Beneficiary id.ID
-	Amount      money.Money // total debited from the wallet
+	Amount      money.Money // what the provider receives
+	Fee         money.Money // the platform fee, same currency; the wallet is debited Amount + Fee
 	Provider    string
 	ClaimKey    string // server-generated, stable, the only identity the provider sees
 	State       State
@@ -68,6 +78,10 @@ type Payout struct {
 	// posted. State changes first (it grants the exclusive right to act); the
 	// idempotent journal follows, and a sweeper finishes any that crashed between.
 	LedgerDone bool
+	// ReturnRoute says where a released or reversed payout's funds went. Normally
+	// the customer's wallet (""). If the wallet cannot take them (frozen, closed)
+	// they are parked in suspense until staff release them.
+	ReturnRoute ReturnRoute
 
 	Version   int64
 	CreatedAt time.Time
@@ -76,8 +90,16 @@ type Payout struct {
 
 // New builds a payout in `requested`. The claim key derives from the payout's
 // own id, so it is stable across every retry and never comes from the client.
-func New(pid, party, quote, beneficiary id.ID, amount money.Money, provider string, now time.Time) (Payout, error) {
+func New(pid, party, quote, beneficiary id.ID, amount, fee money.Money, provider string, now time.Time) (Payout, error) {
+	if fee == (money.Money{}) {
+		fee = money.New(0, amount.Currency()) // an unset fee means no fee
+	}
+	if _, err := amount.Add(fee); err != nil { // same currency, and the total cannot overflow
+		return Payout{}, fmt.Errorf("%w: amount and fee: %v", ErrBadPayout, err)
+	}
 	switch {
+	case fee.Minor() < 0:
+		return Payout{}, fmt.Errorf("%w: fee must not be negative", ErrBadPayout)
 	case pid == (id.ID{}) || party == (id.ID{}) || quote == (id.ID{}) || beneficiary == (id.ID{}):
 		return Payout{}, fmt.Errorf("%w: missing id", ErrBadPayout)
 	case amount.Minor() <= 0:
@@ -86,11 +108,14 @@ func New(pid, party, quote, beneficiary id.ID, amount money.Money, provider stri
 		return Payout{}, fmt.Errorf("%w: missing provider", ErrBadPayout)
 	}
 	return Payout{
-		ID: pid, Party: party, Quote: quote, Beneficiary: beneficiary, Amount: amount,
+		ID: pid, Party: party, Quote: quote, Beneficiary: beneficiary, Amount: amount, Fee: fee,
 		Provider: provider, ClaimKey: "kwego-po-" + pid.String(), State: Requested,
 		LedgerDone: true, CreatedAt: now, UpdatedAt: now,
 	}, nil
 }
+
+// Total is what leaves the customer's wallet: amount plus fee.
+func (p Payout) Total() (money.Money, error) { return p.Amount.Add(p.Fee) }
 
 func (p Payout) move(now time.Time, to State, from ...State) (Payout, error) {
 	for _, f := range from {
@@ -180,6 +205,25 @@ func (p Payout) Reverse(now time.Time) (Payout, error) {
 	q, err := p.move(now, Reversed, Failed)
 	q.LedgerDone = false
 	return q, err
+}
+
+// ParkReturn records that the return journal was posted to suspense, not to the
+// wallet, so the journal is done but the customer is not yet whole.
+func (p Payout) ParkReturn(now time.Time) (Payout, error) {
+	if (p.State != Released && p.State != Reversed && p.State != Rejected) || p.ReturnRoute != ToWallet {
+		return Payout{}, fmt.Errorf("%w: park return in %s/%q", ErrInvalidTransition, p.State, p.ReturnRoute)
+	}
+	p.ReturnRoute, p.LedgerDone, p.UpdatedAt = Parked, true, now
+	return p, nil
+}
+
+// UnparkReturn records that staff moved parked funds from suspense to the wallet.
+func (p Payout) UnparkReturn(now time.Time) (Payout, error) {
+	if p.ReturnRoute != Parked {
+		return Payout{}, fmt.Errorf("%w: nothing parked (%q)", ErrInvalidTransition, p.ReturnRoute)
+	}
+	p.ReturnRoute, p.UpdatedAt = ReleasedFromHold, now
+	return p, nil
 }
 
 // LedgerApplied records that the settle/release/reverse journal is posted.

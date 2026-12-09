@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kwegofx/kwegogo/internal/payout/app"
-	"github.com/kwegofx/kwegogo/internal/payout/domain"
-	"github.com/kwegofx/kwegogo/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/payout/app"
+	"github.com/kwegofx/kwegofx/internal/payout/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
 )
 
 // memRepo is an in-memory Repository with the same optimistic-locking and
@@ -21,9 +21,19 @@ type memRepo struct {
 	saves     int
 	lastLimit int                                    // the Limit of the most recent List call
 	failSave  func(n int, after domain.Payout) error // test hook: fail the n-th Save
+	checked   map[id.ID]time.Time
 }
 
-func newMemRepo() *memRepo { return &memRepo{rows: map[id.ID]domain.Payout{}} }
+func newMemRepo() *memRepo {
+	return &memRepo{rows: map[id.ID]domain.Payout{}, checked: map[id.ID]time.Time{}}
+}
+
+func (r *memRepo) MarkChecked(_ context.Context, payout id.ID, at time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.checked[payout] = at
+	return nil
+}
 
 func (r *memRepo) Insert(_ context.Context, p domain.Payout) (domain.Payout, bool, error) {
 	r.mu.Lock()
@@ -91,10 +101,19 @@ func (r *memRepo) List(_ context.Context, f app.ListFilter) ([]domain.Payout, er
 				continue
 			}
 		}
+		if f.Parked && p.ReturnRoute != domain.Parked {
+			continue
+		}
 		if f.LedgerPending && p.LedgerDone {
 			continue
 		}
 		if !f.UpdatedBefore.IsZero() && !p.UpdatedAt.Before(f.UpdatedBefore) {
+			continue
+		}
+		if !f.UpdatedAfter.IsZero() && !p.UpdatedAt.After(f.UpdatedAfter) {
+			continue
+		}
+		if t, ok := r.checked[p.ID]; ok && !f.CheckedBefore.IsZero() && !t.Before(f.CheckedBefore) {
 			continue
 		}
 		if f.After != nil && !after(p, *f.After) {
@@ -130,7 +149,13 @@ type memLedger struct {
 	wallet   map[id.ID]int64
 	inflight int64
 	clearing int64
-	posted   map[string]int // step key -> times actually applied
+	fees     int64
+	suspense int64
+	frozen   map[id.ID]bool
+	routes   map[string]domain.ReturnRoute
+	refs     map[string]app.LedgerRef // what each posted step was posted with
+	corrupt  map[string]bool          // test hook: Verify reports this step as inconsistent
+	posted   map[string]int           // step key -> times actually applied
 	failOnce map[string]error
 	// afterDecision runs once inside Reserve, after the outcome is decided but
 	// before it is returned: it lets a test interleave another actor there.
@@ -140,7 +165,7 @@ type memLedger struct {
 }
 
 func newMemLedger() *memLedger {
-	return &memLedger{wallet: map[id.ID]int64{}, posted: map[string]int{}, failOnce: map[string]error{}}
+	return &memLedger{wallet: map[id.ID]int64{}, posted: map[string]int{}, failOnce: map[string]error{}, corrupt: map[string]bool{}, refs: map[string]app.LedgerRef{}, frozen: map[id.ID]bool{}, routes: map[string]domain.ReturnRoute{}}
 }
 
 func (l *memLedger) takeFail(name string) error {
@@ -165,6 +190,7 @@ func (l *memLedger) step(r app.LedgerRef, name string, do func()) error {
 	}
 	do()
 	l.posted[key]++
+	l.refs[key] = r
 	return nil
 }
 
@@ -177,7 +203,7 @@ func (l *memLedger) Reserve(_ context.Context, r app.LedgerRef) error {
 		before()
 	}
 	l.mu.Lock()
-	short := l.posted[r.Payout.String()+":reserve"] == 0 && l.wallet[r.Party] < r.Amount.Minor()
+	short := l.posted[r.Payout.String()+":reserve"] == 0 && l.wallet[r.Party] < tot(r)
 	hook := l.afterDecision
 	l.afterDecision = nil
 	l.mu.Unlock()
@@ -190,13 +216,79 @@ func (l *memLedger) Reserve(_ context.Context, r app.LedgerRef) error {
 	if short {
 		return app.ErrInsufficientFunds
 	}
-	return l.step(r, "reserve", func() { l.wallet[r.Party] -= r.Amount.Minor(); l.inflight += r.Amount.Minor() })
+	return l.step(r, "reserve", func() { l.wallet[r.Party] -= tot(r); l.inflight += tot(r) })
 }
 func (l *memLedger) Settle(_ context.Context, r app.LedgerRef) error {
-	return l.step(r, "settle", func() { l.inflight -= r.Amount.Minor(); l.clearing += r.Amount.Minor() })
+	return l.step(r, "settle", func() { l.inflight -= tot(r); l.clearing += r.Amount.Minor(); l.fees += r.Fee.Minor() })
 }
-func (l *memLedger) Release(_ context.Context, r app.LedgerRef) error {
-	return l.step(r, "release", func() { l.inflight -= r.Amount.Minor(); l.wallet[r.Party] += r.Amount.Minor() })
+func (l *memLedger) Release(_ context.Context, r app.LedgerRef) (domain.ReturnRoute, error) {
+	if err := l.takeFail("release"); err != nil {
+		return "", err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	key := r.Payout.String() + ":release"
+	if l.posted[key] > 0 {
+		return l.routes[key], nil // replay: the route was decided once
+	}
+	route := domain.ToWallet
+	if l.frozen[r.Party] {
+		route = domain.Parked
+	}
+	l.inflight -= tot(r)
+	if route == domain.ToWallet {
+		l.wallet[r.Party] += tot(r)
+	} else {
+		l.suspense += tot(r)
+	}
+	l.posted[key]++
+	l.refs[key], l.routes[key] = r, route
+	return route, nil
+}
+
+func (l *memLedger) ReleaseSuspense(_ context.Context, r app.LedgerRef) error {
+	if err := l.takeFail("suspense_release"); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.frozen[r.Party] {
+		return app.ErrWalletUnavailable
+	}
+	key := r.Payout.String() + ":suspense_release"
+	if l.posted[key] > 0 {
+		return nil
+	}
+	l.suspense -= tot(r)
+	l.wallet[r.Party] += tot(r)
+	l.posted[key]++
+	l.refs[key] = r
+	return nil
+}
+
+func (l *memLedger) freeze(party id.ID, frozen bool) {
+	l.mu.Lock()
+	l.frozen[party] = frozen
+	l.mu.Unlock()
+}
+
+// tot is the wallet debit: amount plus fee.
+func tot(r app.LedgerRef) int64 { return r.Amount.Minor() + r.Fee.Minor() }
+
+func (l *memLedger) Verify(_ context.Context, r app.LedgerRef, step app.Step) (app.Posting, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	k := r.Payout.String() + ":" + string(step)
+	was, posted := l.refs[k], l.posted[k] > 0
+	same := was.Amount == r.Amount && was.Fee == r.Fee
+	if step == app.StepRelease && posted {
+		want := r.Return
+		if want == domain.ReleasedFromHold {
+			want = domain.Parked // the release journal went to suspense either way
+		}
+		same = same && l.routes[k] == want
+	}
+	return app.Posting{Posted: posted, Consistent: !l.corrupt[k] && (!posted || same)}, nil
 }
 
 func (l *memLedger) Reserved(_ context.Context, r app.LedgerRef) (bool, error) {
@@ -261,3 +353,64 @@ func (e *eligibility) set(err error) { e.mu.Lock(); e.err = err; e.mu.Unlock() }
 var errBoom = errors.New("boom")
 
 const hour = time.Hour
+
+// memResolutions is an in-memory app.ResolutionRepository.
+type memResolutions struct {
+	mu   sync.Mutex
+	rows map[id.ID]domain.Resolution
+}
+
+func newMemResolutions() *memResolutions { return &memResolutions{rows: map[id.ID]domain.Resolution{}} }
+
+func (m *memResolutions) Insert(_ context.Context, r domain.Resolution) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, o := range m.rows {
+		if o.Payout == r.Payout && (o.Status == domain.ResolutionOpen || o.Status == domain.ResolutionApproved) {
+			return app.ErrResolutionOpen
+		}
+	}
+	m.rows[r.ID] = r
+	return nil
+}
+
+func (m *memResolutions) Get(_ context.Context, i id.ID) (domain.Resolution, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r, ok := m.rows[i]; ok {
+		return r, nil
+	}
+	return domain.Resolution{}, app.ErrResolutionNotFound
+}
+
+func (m *memResolutions) Save(_ context.Context, before, after domain.Resolution) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.rows[before.ID]; !ok || cur.Version != before.Version {
+		return app.ErrConcurrentUpdate
+	}
+	after.Version = before.Version + 1
+	m.rows[before.ID] = after
+	return nil
+}
+
+func (m *memResolutions) ByStatus(_ context.Context, st domain.ResolutionStatus, limit int) ([]domain.Resolution, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []domain.Resolution
+	for _, r := range m.rows {
+		if r.Status == st {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].RequestedAt.Equal(out[j].RequestedAt) {
+			return out[i].RequestedAt.Before(out[j].RequestedAt)
+		}
+		return bytes.Compare(out[i].ID[:], out[j].ID[:]) < 0
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}

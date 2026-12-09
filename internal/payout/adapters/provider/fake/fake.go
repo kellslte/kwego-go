@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/kwegofx/kwegogo/internal/payout/app"
+	"github.com/kwegofx/kwegofx/internal/payout/app"
 )
 
 // Mode decides what the next new Submit does.
@@ -38,6 +38,8 @@ type Provider struct {
 	total     int
 	seq       int
 	lookupErr error
+	lookups   int
+	blankRefs bool
 	// Hook runs inside Submit before it answers; tests use it to widen race windows.
 	Hook func()
 }
@@ -50,6 +52,12 @@ func (p *Provider) SetLookupError(err error) { p.mu.Lock(); p.lookupErr = err; p
 func (p *Provider) SetMode(m Mode) { p.mu.Lock(); p.mode = m; p.mu.Unlock() }
 
 // TotalCalls is the number of Submit calls received, repeats included.
+// BlankReferences makes Lookup answer without a provider reference, like a sloppy API.
+func (p *Provider) BlankReferences(b bool) { p.mu.Lock(); p.blankRefs = b; p.mu.Unlock() }
+
+// Lookups is how many times Lookup was called.
+func (p *Provider) Lookups() int { p.mu.Lock(); defer p.mu.Unlock(); return p.lookups }
+
 func (p *Provider) TotalCalls() int { p.mu.Lock(); defer p.mu.Unlock(); return p.total }
 
 // Calls is how many times this claim key was submitted.
@@ -120,12 +128,16 @@ func (p *Provider) Lookup(ctx context.Context, claim string) (app.LookupResult, 
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.lookups++
 	if p.lookupErr != nil {
 		return app.LookupResult{}, p.lookupErr
 	}
 	r := p.records[claim]
 	if r == nil {
 		return app.LookupResult{Status: app.LookupUnknown}, nil
+	}
+	if p.blankRefs {
+		return app.LookupResult{Status: r.status, Code: r.code}, nil
 	}
 	return app.LookupResult{Status: r.status, Reference: r.ref, Code: r.code}, nil
 }

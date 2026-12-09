@@ -1,4 +1,4 @@
-module github.com/kwegofx/kwegogo
+module github.com/kwegofx/kwegofx
 
 go 1.27.4
 

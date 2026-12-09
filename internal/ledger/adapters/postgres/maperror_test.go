@@ -6,8 +6,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/kwegofx/kwegogo/internal/ledger/app"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/ledger/app"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 func TestOnlyTheBalanceFloorMeansInsufficientFunds(t *testing.T) {

@@ -1,5 +1,6 @@
-// Command api serves HTTP. For now it only answers /healthz: handlers are
-// driving adapters and arrive with the first use case that needs one.
+// Command api serves HTTP: health checks and the provider webhook endpoint.
+// Customer-facing handlers are driving adapters and arrive with the first use case
+// that needs one (the payout request endpoint waits for the auth, quote and beneficiary contexts).
 package main
 
 import (
@@ -11,33 +12,68 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kwegofx/kwegofx/internal/bootstrap"
+	"github.com/kwegofx/kwegofx/internal/platform/clock"
+	"github.com/kwegofx/kwegofx/internal/platform/problem"
 )
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	addr := os.Getenv("KWEGO_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:8080"
+	if err := run(log); err != nil {
+		log.Error("api stopped", "err", err)
+		os.Exit(1)
 	}
+}
+
+func run(log *slog.Logger) error {
+	cfg, err := bootstrap.LoadConfig(os.Getenv)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return errors.New("cannot create the database pool")
+	}
+	defer pool.Close()
+	payout, err := bootstrap.BuildPayout(pool, cfg, bootstrap.Ports{}, log, clock.System{})
+	if err != nil {
+		return err
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	// Readiness is "can serve traffic", which needs the database. Liveness (healthz) must not.
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		c, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := pool.Ping(c); err != nil {
+			problem.Write(w, problem.New("not_ready", http.StatusServiceUnavailable, "The service is not ready"))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	payout.Webhooks.Register(mux)
+
 	srv := &http.Server{
-		Addr: addr, Handler: mux,
+		Addr: cfg.APIAddr, Handler: mux,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
-	log.Info("api listening", "addr", addr)
+	log.Info("api listening", "addr", cfg.APIAddr, "providers", len(cfg.Providers))
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		log.Error("api stopped", "err", err)
-		os.Exit(1)
+		return err
 	}
+	return nil
 }

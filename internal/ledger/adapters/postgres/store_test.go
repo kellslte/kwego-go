@@ -10,12 +10,12 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/kwegofx/kwegogo/internal/ledger/adapters/postgres"
-	"github.com/kwegofx/kwegogo/internal/ledger/app"
-	"github.com/kwegofx/kwegogo/internal/ledger/domain"
-	"github.com/kwegofx/kwegogo/internal/platform/id"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
-	"github.com/kwegofx/kwegogo/internal/platform/pgtest"
+	"github.com/kwegofx/kwegofx/internal/ledger/adapters/postgres"
+	"github.com/kwegofx/kwegofx/internal/ledger/app"
+	"github.com/kwegofx/kwegofx/internal/ledger/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/platform/pgtest"
 )
 
 var gbp, _ = money.NewCurrency("GBP", 2)

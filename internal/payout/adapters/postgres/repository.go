@@ -7,14 +7,15 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/kwegofx/kwegogo/internal/payout/app"
-	"github.com/kwegofx/kwegogo/internal/payout/domain"
-	"github.com/kwegofx/kwegogo/internal/platform/id"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/payout/app"
+	"github.com/kwegofx/kwegofx/internal/payout/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 type Repository struct{ pool *pgxpool.Pool }
@@ -23,9 +24,9 @@ func NewRepository(pool *pgxpool.Pool) *Repository { return &Repository{pool: po
 
 var _ app.Repository = (*Repository)(nil)
 
-const cols = `p.id, p.party_id, p.quote_id, p.beneficiary_id, p.amount, p.currency, c.exponent, p.provider,
+const cols = `p.id, p.party_id, p.quote_id, p.beneficiary_id, p.amount, p.fee, p.currency, c.exponent, p.provider,
 	p.claim_key, p.state, p.provider_reference, p.failure_code, p.submission_started_at, p.ledger_done,
-	p.version, p.created_at, p.updated_at`
+	p.return_route, p.version, p.created_at, p.updated_at`
 
 const from = ` FROM payout.payouts p JOIN ref.currencies c ON c.code = p.currency`
 
@@ -33,14 +34,16 @@ func scan(row pgx.Row) (domain.Payout, error) {
 	var (
 		p       domain.Payout
 		amount  int64
+		fee     int64
 		code    string
 		exp     int16
 		state   string
+		route   string
 		ref, fc *string
 	)
-	if err := row.Scan(&p.ID, &p.Party, &p.Quote, &p.Beneficiary, &amount, &code, &exp, &p.Provider,
+	if err := row.Scan(&p.ID, &p.Party, &p.Quote, &p.Beneficiary, &amount, &fee, &code, &exp, &p.Provider,
 		&p.ClaimKey, &state, &ref, &fc, &p.SubmissionStartedAt, &p.LedgerDone,
-		&p.Version, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		&route, &p.Version, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return domain.Payout{}, err
 	}
 	if exp < 0 || exp > 4 {
@@ -50,7 +53,8 @@ func scan(row pgx.Row) (domain.Payout, error) {
 	if err != nil {
 		return domain.Payout{}, err
 	}
-	p.Amount, p.State = money.New(amount, cur), domain.State(state)
+	p.Amount, p.Fee, p.State = money.New(amount, cur), money.New(fee, cur), domain.State(state)
+	p.ReturnRoute = domain.ReturnRoute(route)
 	if ref != nil {
 		p.ProviderRef = *ref
 	}
@@ -82,12 +86,12 @@ func (r *Repository) GetByClaimKey(ctx context.Context, key string) (domain.Payo
 
 func (r *Repository) Insert(ctx context.Context, p domain.Payout) (domain.Payout, bool, error) {
 	tag, err := r.pool.Exec(ctx, `
-		INSERT INTO payout.payouts (id, party_id, quote_id, beneficiary_id, amount, currency, provider, claim_key,
+		INSERT INTO payout.payouts (id, party_id, quote_id, beneficiary_id, amount, fee, currency, provider, claim_key,
 		                            state, ledger_done, version, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,$11,$12)
+		VALUES ($1,$2,$3,$4,$5,$13,$6,$7,$8,$9,$10,0,$11,$12)
 		ON CONFLICT (quote_id) DO NOTHING`,
 		p.ID, p.Party, p.Quote, p.Beneficiary, p.Amount.Minor(), p.Amount.Currency().Code(), p.Provider,
-		p.ClaimKey, string(p.State), p.LedgerDone, p.CreatedAt, p.UpdatedAt)
+		p.ClaimKey, string(p.State), p.LedgerDone, p.CreatedAt, p.UpdatedAt, p.Fee.Minor())
 	if err != nil {
 		return domain.Payout{}, false, err
 	}
@@ -103,10 +107,10 @@ func (r *Repository) Insert(ctx context.Context, p domain.Payout) (domain.Payout
 func (r *Repository) Save(ctx context.Context, before, after domain.Payout) error {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE payout.payouts SET state = $3, provider_reference = $4, failure_code = $5,
-		       submission_started_at = $6, ledger_done = $7, updated_at = $8, version = version + 1
+		       submission_started_at = $6, ledger_done = $7, updated_at = $8, return_route = $9, version = version + 1
 		WHERE id = $1 AND version = $2`,
 		before.ID, before.Version, string(after.State), nullable(after.ProviderRef), nullable(after.FailureCode),
-		after.SubmissionStartedAt, after.LedgerDone, after.UpdatedAt)
+		after.SubmissionStartedAt, after.LedgerDone, after.UpdatedAt, string(after.ReturnRoute))
 	if err != nil {
 		return err
 	}
@@ -114,6 +118,13 @@ func (r *Repository) Save(ctx context.Context, before, after domain.Payout) erro
 		return app.ErrConcurrentUpdate
 	}
 	return nil
+}
+
+// MarkChecked is deliberately not versioned: it must never make a concurrent
+// state change fail, and it carries no state.
+func (r *Repository) MarkChecked(ctx context.Context, payout id.ID, at time.Time) error {
+	_, err := r.pool.Exec(ctx, `UPDATE payout.payouts SET checked_at = $2 WHERE id = $1`, payout, at)
+	return err
 }
 
 func nullable(s string) *string {
@@ -133,11 +144,20 @@ func (r *Repository) List(ctx context.Context, f app.ListFilter) ([]domain.Payou
 		}
 		where = append(where, "p.state = ANY("+arg(ss)+")")
 	}
+	if f.Parked {
+		where = append(where, "p.return_route = 'suspense'")
+	}
 	if f.LedgerPending {
 		where = append(where, "NOT p.ledger_done")
 	}
 	if !f.UpdatedBefore.IsZero() {
 		where = append(where, "p.updated_at < "+arg(f.UpdatedBefore))
+	}
+	if !f.UpdatedAfter.IsZero() {
+		where = append(where, "p.updated_at > "+arg(f.UpdatedAfter))
+	}
+	if !f.CheckedBefore.IsZero() {
+		where = append(where, "(p.checked_at IS NULL OR p.checked_at < "+arg(f.CheckedBefore)+")")
 	}
 	if f.After != nil {
 		where = append(where, "(p.updated_at, p.id) > ("+arg(f.After.UpdatedAt)+", "+arg(f.After.ID)+")")

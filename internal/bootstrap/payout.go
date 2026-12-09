@@ -1,0 +1,119 @@
+package bootstrap
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	ledgerpg "github.com/kwegofx/kwegofx/internal/ledger/adapters/postgres"
+	ledgerapp "github.com/kwegofx/kwegofx/internal/ledger/app"
+	"github.com/kwegofx/kwegofx/internal/payout/adapters/ledger"
+	"github.com/kwegofx/kwegofx/internal/payout/adapters/postgres"
+	"github.com/kwegofx/kwegofx/internal/payout/adapters/provider/httpprovider"
+	"github.com/kwegofx/kwegofx/internal/payout/adapters/schedule"
+	"github.com/kwegofx/kwegofx/internal/payout/adapters/webhook"
+	"github.com/kwegofx/kwegofx/internal/payout/app"
+	"github.com/kwegofx/kwegofx/internal/platform/clock"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/jobs"
+	"github.com/kwegofx/kwegofx/internal/platform/metrics"
+)
+
+// Ports are the payout context's inputs that belong to contexts which do not exist
+// yet (pricing, beneficiaries, eligibility). Any left nil fails closed: nothing new
+// is reserved or submitted, while healing of existing payouts carries on.
+type Ports struct {
+	Quotes        app.QuoteReader
+	Beneficiaries app.BeneficiaryReader
+	Eligibility   app.Eligibility
+}
+
+// Payout is the wired payout context.
+type Payout struct {
+	Service  *app.Service
+	Webhooks *webhook.Handler
+}
+
+// errNotWired is deliberately NOT one of the definitive refusals (ErrNotEligible,
+// ErrQuoteNotFound, ...): a missing port must never reject or cancel a payout.
+var errNotWired = errors.New("payout: this dependency is not wired in this build")
+
+type notWired struct{}
+
+func (notWired) Get(context.Context, id.ID) (app.Quote, error) { return app.Quote{}, errNotWired }
+func (notWired) Check(context.Context, id.ID, string) error    { return errNotWired }
+
+type notWiredBeneficiaries struct{}
+
+func (notWiredBeneficiaries) Get(context.Context, id.ID) (app.Beneficiary, error) {
+	return app.Beneficiary{}, errNotWired
+}
+
+// providers resolves configured providers; anything else is unavailable (fails closed).
+type providers map[string]app.PayoutProvider
+
+func (p providers) For(name string) (app.PayoutProvider, error) {
+	if prov, ok := p[name]; ok && prov != nil {
+		return prov, nil
+	}
+	return nil, app.ErrProviderUnavailable
+}
+
+// BuildPayout wires the payout context onto a connection pool.
+func BuildPayout(pool *pgxpool.Pool, cfg Config, ports Ports, log *slog.Logger, clk clock.Clock) (*Payout, error) {
+	reg, endpoints := providers{}, map[string]webhook.Endpoint{}
+	for _, pc := range cfg.Providers {
+		entry, ok := catalog[pc.Name]
+		if !ok {
+			return nil, fmt.Errorf("provider %q is not in this build", pc.Name)
+		}
+		client, err := httpprovider.New(httpprovider.Config{
+			Name: pc.Name, BaseURL: pc.BaseURL, Dialect: entry.Dialect, AllowInsecure: pc.AllowInsecure,
+			Auth: httpprovider.HMACAuth{KeyID: pc.KeyID, Secret: pc.Secret, Clock: clk},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("provider %s: %w", pc.Name, err)
+		}
+		reg[pc.Name] = client
+		endpoints[pc.Name] = webhook.Endpoint{
+			Verifier: httpprovider.WebhookVerifier{Secrets: pc.WebhookSecrets, Clock: clk},
+			Dialect:  entry.Events,
+		}
+	}
+	var missing []string
+	if ports.Quotes == nil {
+		ports.Quotes, missing = notWired{}, append(missing, "quotes")
+	}
+	if ports.Beneficiaries == nil {
+		ports.Beneficiaries, missing = notWiredBeneficiaries{}, append(missing, "beneficiaries")
+	}
+	if ports.Eligibility == nil {
+		ports.Eligibility, missing = notWired{}, append(missing, "eligibility")
+	}
+	if len(missing) > 0 {
+		log.Warn("payout ports not wired: new payouts and submissions fail closed; existing payouts still heal", "ports", missing)
+	}
+	svc := app.NewService(app.Deps{
+		Repo:        postgres.NewRepository(pool),
+		Ledger:      ledger.New(ledgerapp.NewService(ledgerpg.NewStore(pool), id.V7{})),
+		Providers:   reg,
+		Resolutions: postgres.NewResolutions(pool),
+		Quotes:      ports.Quotes, Beneficiary: ports.Beneficiaries, Eligibility: ports.Eligibility,
+		Clock: clk, IDs: id.V7{}, Log: log,
+	})
+	return &Payout{
+		Service:  svc,
+		Webhooks: &webhook.Handler{Endpoints: endpoints, Svc: svc, Log: log},
+	}, nil
+}
+
+// Jobs are the payout context's periodic jobs for the worker.
+func (p *Payout) Jobs(cfg Config, m *metrics.Registry, clk clock.Clock) []jobs.Job {
+	return []jobs.Job{
+		schedule.Sweep(p.Service, m, cfg.SweepEvery),
+		schedule.Audit(p.Service, m, clk, cfg.AuditEvery, cfg.AuditWindow),
+	}
+}

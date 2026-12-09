@@ -6,9 +6,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/kwegofx/kwegogo/internal/payout/domain"
-	"github.com/kwegofx/kwegogo/internal/platform/clock"
-	"github.com/kwegofx/kwegogo/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/payout/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/clock"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
 )
 
 // Config holds timing knobs. Zero values get safe defaults, and the stale
@@ -22,6 +22,7 @@ type Config struct {
 	StaleSubmitting time.Duration // a `submitting` payout quiet this long is reconciled
 	StaleSubmitted  time.Duration // a `submitted` payout with no settlement this long is looked up
 	AlertUncertain  time.Duration // an `uncertain` payout unresolved this long is reported as stuck
+	LookupBackoff   time.Duration // the sweeper asks the provider about one payout at most this often
 	SweepPageSize   int           // rows per page in a sweep pass
 	SweepMaxPerStep int           // rows examined per sweep step per pass
 }
@@ -39,6 +40,7 @@ func (c Config) withDefaults() Config {
 	def(&c.StaleSubmitting, 2*time.Minute)
 	def(&c.StaleSubmitted, 10*time.Minute)
 	def(&c.AlertUncertain, time.Hour)
+	def(&c.LookupBackoff, 5*time.Minute)
 	if c.SweepPageSize <= 0 {
 		c.SweepPageSize = 100
 	}
@@ -63,6 +65,7 @@ type Deps struct {
 	Repo        Repository
 	Ledger      Ledger
 	Providers   Providers
+	Resolutions ResolutionRepository // optional: without it the staff flow is disabled
 	Quotes      QuoteReader
 	Beneficiary BeneficiaryReader
 	Eligibility Eligibility
@@ -130,7 +133,7 @@ func (s *Service) apply(ctx context.Context, payout id.ID, fn func(domain.Payout
 }
 
 func (s *Service) ref(p domain.Payout) LedgerRef {
-	return LedgerRef{Payout: p.ID, Party: p.Party, Provider: p.Provider, Amount: p.Amount}
+	return LedgerRef{Payout: p.ID, Party: p.Party, Provider: p.Provider, Amount: p.Amount, Fee: p.Fee, Return: p.ReturnRoute}
 }
 
 // RequestPayout creates a payout from a server-priced quote and reserves the
@@ -175,7 +178,7 @@ func (s *Service) RequestPayout(ctx context.Context, party, quote id.ID) (domain
 		if b.Party != party || !b.Verified {
 			return domain.Payout{}, ErrBeneficiaryNotUsable
 		}
-		np, err := domain.New(s.d.IDs.New(), party, q.ID, q.Beneficiary, q.Amount, q.Provider, now)
+		np, err := domain.New(s.d.IDs.New(), party, q.ID, q.Beneficiary, q.Amount, q.Fee, q.Provider, now)
 		if err != nil {
 			return domain.Payout{}, err
 		}
@@ -300,7 +303,8 @@ func (s *Service) reserve(ctx context.Context, p domain.Payout) (domain.Payout, 
 			// We posted the reservation but the payout was rejected over us (we were
 			// reclaimed and the reclaimer refused). The journal is ours and nothing
 			// else will release it: give it back. Idempotent.
-			if uerr := s.d.Ledger.Release(wctx, s.ref(held)); uerr != nil {
+			// If the wallet cannot take it, the sweeper parks it (finishLedger sees the route).
+			if _, uerr := s.d.Ledger.Release(wctx, s.ref(held)); uerr != nil {
 				return cur, uerr
 			}
 		}
@@ -434,7 +438,17 @@ func (s *Service) record(ctx context.Context, payout id.ID, res SubmitResult) er
 	_, err := s.apply(rctx, payout, fn)
 	switch {
 	case errors.Is(err, domain.ErrInvalidTransition):
-		return nil // a webhook already moved it on; the newer state wins
+		// A webhook already moved it on; the newer state wins. But if the two answers
+		// contradict each other a human must see it.
+		cur, gerr := s.d.Repo.Get(rctx, payout)
+		if gerr != nil {
+			return gerr
+		}
+		if contradicts(res.Outcome, cur.State) {
+			s.d.Log.Error("provider reply contradicts recorded state", "payout", payout, "state", cur.State)
+			return ErrConflictingOutcome
+		}
+		return nil
 	case err != nil:
 		return err // stays `submitting`; the sweeper reconciles it
 	}
@@ -442,6 +456,18 @@ func (s *Service) record(ctx context.Context, payout id.ID, res SubmitResult) er
 		return s.Reverse(ctx, payout)
 	}
 	return nil
+}
+
+// contradicts reports whether a synchronous provider answer is incompatible with
+// a state already recorded (usually by a webhook that arrived first).
+func contradicts(o Outcome, st domain.State) bool {
+	switch o {
+	case Rejected:
+		return st == domain.Settled
+	case Accepted:
+		return st == domain.Failed || st == domain.Reversed
+	}
+	return false
 }
 
 func codeOr(c, fallback string) string {
@@ -508,13 +534,19 @@ func (s *Service) finishLedger(ctx context.Context, payout id.ID) error {
 	case domain.Settled:
 		err = s.d.Ledger.Settle(ctx, s.ref(p))
 	case domain.Released, domain.Reversed:
-		err = s.d.Ledger.Release(ctx, s.ref(p))
+		var parked bool
+		if parked, err = s.returnFunds(ctx, p); parked || err != nil {
+			return err
+		}
 	case domain.Rejected:
 		// A refusal means no reservation exists, unless a stale holder posted one
 		// over it. Unwind exactly that case.
 		var posted bool
 		if posted, err = s.d.Ledger.Reserved(ctx, s.ref(p)); err == nil && posted {
-			err = s.d.Ledger.Release(ctx, s.ref(p))
+			var parked bool
+			if parked, err = s.returnFunds(ctx, p); parked || err != nil {
+				return err
+			}
 		} else if err == nil && s.d.Clock.Now().Sub(p.UpdatedAt) < s.d.Config.StaleReserving {
 			// A stale holder can still post until its own call times out, which
 			// StaleReserving outlasts. Keep the payout on the sweep until then, so
@@ -535,8 +567,27 @@ func (s *Service) finishLedger(ctx context.Context, payout id.ID) error {
 	return err
 }
 
+// returnFunds gives a payout's reserved funds back. If the customer's wallet
+// cannot take them they go to suspense instead, which is recorded on the payout
+// (parked=true, and the journal is then done): the money is safe, the customer is
+// not yet whole, and staff are alerted.
+func (s *Service) returnFunds(ctx context.Context, p domain.Payout) (parked bool, err error) {
+	route, err := s.d.Ledger.Release(ctx, s.ref(p))
+	if err != nil || route != domain.Parked {
+		return false, err
+	}
+	s.d.Log.Error("returned funds parked in suspense: customer wallet cannot take them", "payout", p.ID)
+	now := s.d.Clock.Now()
+	_, err = s.apply(ctx, p.ID, func(c domain.Payout) (domain.Payout, error) { return c.ParkReturn(now) })
+	if errors.Is(err, domain.ErrInvalidTransition) {
+		return true, nil // someone else already recorded it
+	}
+	return true, err
+}
+
 // ProviderEvent is a verified, provider-neutral outcome from a webhook or poll.
 type ProviderEvent struct {
+	Provider  string // the VERIFIED provider the event came from; must equal the payout's provider
 	ClaimKey  string
 	Settled   bool // true: settled; false: definitively failed
 	Reference string
@@ -550,6 +601,10 @@ func (s *Service) ApplyProviderEvent(ctx context.Context, ev ProviderEvent) erro
 	p, err := s.d.Repo.GetByClaimKey(ctx, ev.ClaimKey)
 	if err != nil {
 		return err
+	}
+	if ev.Provider == "" || ev.Provider != p.Provider {
+		s.d.Log.Error("provider event refused: provider mismatch", "payout", p.ID, "payout_provider", p.Provider, "event_provider", ev.Provider)
+		return ErrProviderMismatch
 	}
 	now := s.d.Clock.Now()
 	if ev.Settled {
@@ -611,6 +666,9 @@ func (s *Service) Reconcile(ctx context.Context, payout id.ID) (bool, error) {
 	lctx, cancel := context.WithTimeout(ctx, s.d.Config.SubmitTimeout)
 	defer cancel()
 	res, err := prov.Lookup(lctx, p.ClaimKey)
+	if cerr := s.d.Repo.MarkChecked(context.WithoutCancel(ctx), p.ID, s.d.Clock.Now()); cerr != nil {
+		s.d.Log.Warn("could not record lookup time", "payout", p.ID, "err", cerr)
+	}
 	if err != nil {
 		// No answer is not an answer: nothing changes. It is returned so a provider
 		// outage shows up in SweepResult.Errors instead of looking like a quiet pass.
@@ -618,13 +676,20 @@ func (s *Service) Reconcile(ctx context.Context, payout id.ID) (bool, error) {
 		return false, err
 	}
 	now := s.d.Clock.Now()
+	// A "pending" or "settled" answer that names nothing and cannot be tied to a
+	// reference we already hold is not proof: leave the payout as it is.
+	nameless := res.Reference == "" && p.ProviderRef == ""
 	switch res.Status {
 	case LookupSettled:
-		return true, s.ApplyProviderEvent(ctx, ProviderEvent{ClaimKey: p.ClaimKey, Settled: true, Reference: res.Reference})
+		if nameless {
+			s.d.Log.Warn("provider reported settled without a reference; left unchanged", "payout", p.ID)
+			return false, nil
+		}
+		return true, s.ApplyProviderEvent(ctx, ProviderEvent{Provider: p.Provider, ClaimKey: p.ClaimKey, Settled: true, Reference: res.Reference})
 	case LookupFailed:
-		return true, s.ApplyProviderEvent(ctx, ProviderEvent{ClaimKey: p.ClaimKey, Code: res.Code})
+		return true, s.ApplyProviderEvent(ctx, ProviderEvent{Provider: p.Provider, ClaimKey: p.ClaimKey, Code: res.Code})
 	case LookupPending:
-		if p.State != domain.Submitting && p.State != domain.Uncertain {
+		if (p.State != domain.Submitting && p.State != domain.Uncertain) || nameless {
 			return false, nil
 		}
 		_, err = s.apply(ctx, p.ID, func(c domain.Payout) (domain.Payout, error) { return c.Accept(res.Reference, now) })
@@ -642,7 +707,13 @@ func (s *Service) Reconcile(ctx context.Context, payout id.ID) (bool, error) {
 
 // SweepResult counts what one Sweep pass actually changed. A step that looked
 // at a payout and learned nothing is not counted.
-type SweepResult struct{ Resumed, Submitted, LedgerFinished, Reversed, Reconciled, StuckUncertain, Errors int }
+type SweepResult struct {
+	Resumed, Submitted, LedgerFinished, Reversed, Reconciled int
+	StuckUncertain                                           int // uncertain payouts unresolved past AlertUncertain: need a staff resolution
+	Parked                                                   int // payouts whose returned funds sit in suspense: need a staff resolution
+	ResolutionsApplied                                       int // approved staff resolutions the sweeper carried out
+	Errors                                                   int
+}
 
 // Sweep finishes work that a crash, an outage or a lost webhook left open.
 // Every action is the same idempotent step a normal request would take.
@@ -711,19 +782,45 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 			a, err := s.d.Repo.Get(ctx, p.ID)
 			return err == nil && a.State == domain.Reversed, err
 		}, &r.Reversed)
-	step(ListFilter{States: []domain.State{domain.Submitting}, UpdatedBefore: now.Add(-c.StaleSubmitting)},
-		func(p domain.Payout) (bool, error) { return s.Reconcile(ctx, p.ID) }, &r.Reconciled)
-	step(ListFilter{States: []domain.State{domain.Submitted}, UpdatedBefore: now.Add(-c.StaleSubmitted)},
-		func(p domain.Payout) (bool, error) { return s.Reconcile(ctx, p.ID) }, &r.Reconciled)
-	step(ListFilter{States: []domain.State{domain.Uncertain}},
+	// Lookups: each payout is asked about at most once per LookupBackoff, so rows that stay
+	// legitimately pending leave the candidate set and never crowd out newer ones.
+	backoff := now.Add(-c.LookupBackoff)
+	reconcile := func(p domain.Payout) (bool, error) { return s.Reconcile(ctx, p.ID) }
+	step(ListFilter{States: []domain.State{domain.Submitting}, UpdatedBefore: now.Add(-c.StaleSubmitting), CheckedBefore: backoff}, reconcile, &r.Reconciled)
+	step(ListFilter{States: []domain.State{domain.Submitted}, UpdatedBefore: now.Add(-c.StaleSubmitted), CheckedBefore: backoff}, reconcile, &r.Reconciled)
+	step(ListFilter{States: []domain.State{domain.Uncertain}, CheckedBefore: backoff}, reconcile, &r.Reconciled)
+	// Stuck count covers every uncertain payout past the alert age, looked up or backed off.
+	step(ListFilter{States: []domain.State{domain.Uncertain}, UpdatedBefore: now.Add(-c.AlertUncertain)},
 		func(p domain.Payout) (bool, error) {
-			resolved, err := s.Reconcile(ctx, p.ID)
-			if err == nil && !resolved && now.Sub(p.UpdatedAt) > c.AlertUncertain {
-				r.StuckUncertain++
-				s.d.Log.Error("payout stuck uncertain: needs staff reconciliation", "payout", p.ID, "since", p.UpdatedAt)
+			r.StuckUncertain++
+			s.d.Log.Error("payout stuck uncertain: needs staff reconciliation", "payout", p.ID, "since", p.UpdatedAt)
+			return false, nil
+		}, new(int))
+	// Approved staff resolutions whose application was interrupted.
+	if s.d.Resolutions != nil {
+		approved, err := s.d.Resolutions.ByStatus(ctx, domain.ResolutionApproved, c.SweepPageSize)
+		if err != nil {
+			r.Errors++
+		}
+		for _, a := range approved {
+			if err := s.ApplyResolution(ctx, a.ID); err != nil {
+				if errors.Is(err, ErrNotResolvable) || errors.Is(err, ErrWalletUnavailable) {
+					continue // voided, or the wallet is still frozen: stays visible through payout_parked, not as a job failure
+				}
+				r.Errors++
+				s.d.Log.Warn("approved resolution could not be applied yet", "resolution", a.ID, "err", err)
+				continue
 			}
-			return resolved, err
-		}, &r.Reconciled)
+			r.ResolutionsApplied++
+		}
+	}
+	// Customer funds in suspense are safe but not yet the customer's: always visible.
+	step(ListFilter{Parked: true},
+		func(p domain.Payout) (bool, error) {
+			r.Parked++
+			s.d.Log.Error("returned funds still in suspense: needs a staff resolution", "payout", p.ID)
+			return false, nil
+		}, new(int))
 	return r
 }
 
@@ -734,4 +831,76 @@ func ignore(err error, targets ...error) error {
 		}
 	}
 	return err
+}
+
+// AuditResult is what one reconciliation pass found.
+type AuditResult struct{ Checked, Discrepancies, Errors int }
+
+// VerifyLedger reconciles payouts changed since `since` whose journals are
+// finished against the ledger: every journal the payout's state requires must
+// exist with exactly the legs its amounts require (amount to the provider, fee to
+// fee revenue), and no journal it forbids may exist. It only reads and reports.
+// Drift is logged at error level with the payout id and nothing else.
+func (s *Service) VerifyLedger(ctx context.Context, since time.Time) AuditResult {
+	var r AuditResult
+	f := ListFilter{
+		States:       []domain.State{domain.Settled, domain.Released, domain.Reversed, domain.Rejected},
+		UpdatedAfter: since,
+		Limit:        s.d.Config.SweepPageSize,
+	}
+	for {
+		ps, err := s.d.Repo.List(ctx, f)
+		if err != nil {
+			r.Errors++
+			return r
+		}
+		for _, p := range ps {
+			if !p.LedgerDone {
+				continue // a journal is still owed; the sweeper is on it
+			}
+			r.Checked++
+			ok, err := s.verify(ctx, p)
+			switch {
+			case err != nil:
+				r.Errors++
+				s.d.Log.Warn("ledger verification failed", "payout", p.ID, "err", err)
+			case !ok:
+				r.Discrepancies++
+				s.d.Log.Error("ledger does not match payout", "payout", p.ID, "state", p.State)
+			}
+		}
+		if len(ps) < s.d.Config.SweepPageSize {
+			return r
+		}
+		last := ps[len(ps)-1]
+		f.After = &Cursor{UpdatedAt: last.UpdatedAt, ID: last.ID}
+	}
+}
+
+func (s *Service) verify(ctx context.Context, p domain.Payout) (bool, error) {
+	ref := s.ref(p)
+	var posting [4]Posting
+	for i, step := range []Step{StepReserve, StepSettle, StepRelease, StepSuspenseRelease} {
+		got, err := s.d.Ledger.Verify(ctx, ref, step)
+		if err != nil {
+			return false, err
+		}
+		if got.Posted && !got.Consistent {
+			return false, nil // a journal exists with the wrong legs
+		}
+		posting[i] = got
+	}
+	reserve, settle, release, fromHold := posting[0].Posted, posting[1].Posted, posting[2].Posted, posting[3].Posted
+	if fromHold != (p.ReturnRoute == domain.ReleasedFromHold) {
+		return false, nil // funds left suspense without a record, or the record claims a journal that is not there
+	}
+	switch p.State {
+	case domain.Settled:
+		return reserve && settle && !release && !fromHold, nil
+	case domain.Released, domain.Reversed:
+		return reserve && release && !settle, nil
+	case domain.Rejected:
+		return !settle && reserve == release, nil // nothing was held, or what was held was returned
+	}
+	return true, nil
 }

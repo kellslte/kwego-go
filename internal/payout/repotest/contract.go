@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kwegofx/kwegogo/internal/payout/app"
-	"github.com/kwegofx/kwegogo/internal/payout/domain"
-	"github.com/kwegofx/kwegogo/internal/platform/id"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/payout/app"
+	"github.com/kwegofx/kwegofx/internal/payout/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 var (
@@ -24,7 +24,7 @@ var (
 
 func newPayout(t *testing.T, at time.Time) domain.Payout {
 	t.Helper()
-	p, err := domain.New(ids.New(), ids.New(), ids.New(), ids.New(), money.New(1234, gbp), "fake", at)
+	p, err := domain.New(ids.New(), ids.New(), ids.New(), ids.New(), money.New(1234, gbp), money.New(56, gbp), "fake", at)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +74,49 @@ func Run(t *testing.T, newRepo func(t *testing.T) app.Repository) {
 		}
 		if _, err := r.GetByClaimKey(ctx, "nope"); !errors.Is(err, app.ErrNotFound) {
 			t.Errorf("claim miss: %v", err)
+		}
+	})
+
+	t.Run("fee and return route persist, and the parked filter finds parked funds", func(t *testing.T) {
+		r := newRepo(t)
+		p := insert(t, r, newPayout(t, base))
+		other := insert(t, r, newPayout(t, base.Add(time.Second)))
+		if got, _ := r.Get(ctx, p.ID); got.Fee.Minor() != 56 || got.Amount.Minor() != 1234 {
+			t.Fatalf("fee/amount lost: %+v", got)
+		}
+		at := base.Add(time.Minute)
+		for _, f := range []func(domain.Payout) (domain.Payout, error){
+			func(c domain.Payout) (domain.Payout, error) { return c.BeginReserve(at) },
+			func(c domain.Payout) (domain.Payout, error) { return c.Reserve(at) },
+			func(c domain.Payout) (domain.Payout, error) { return c.Release(at) },
+			func(c domain.Payout) (domain.Payout, error) { return c.ParkReturn(at) },
+		} {
+			cur, _ := r.Get(ctx, p.ID)
+			next, err := f(cur)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Save(ctx, cur, next); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, _ := r.Get(ctx, p.ID)
+		if got.ReturnRoute != domain.Parked || !got.LedgerDone {
+			t.Fatalf("%+v", got)
+		}
+		ps, err := r.List(ctx, app.ListFilter{Parked: true})
+		if err != nil || len(ps) != 1 || ps[0].ID != p.ID {
+			t.Fatalf("parked filter: %d %v (other %v)", len(ps), err, other.ID)
+		}
+		next, _ := got.UnparkReturn(at)
+		if err := r.Save(ctx, got, next); err != nil {
+			t.Fatal(err)
+		}
+		if ps, _ := r.List(ctx, app.ListFilter{Parked: true}); len(ps) != 0 {
+			t.Fatal("released funds still listed as parked")
+		}
+		if got, _ = r.Get(ctx, p.ID); got.ReturnRoute != domain.ReleasedFromHold {
+			t.Fatalf("%+v", got)
 		}
 	})
 
@@ -168,6 +211,26 @@ func Run(t *testing.T, newRepo func(t *testing.T) app.Repository) {
 		}
 		if n := count(app.ListFilter{Limit: 3}); n != 3 {
 			t.Errorf("limit: %d", n)
+		}
+
+		if n := count(app.ListFilter{UpdatedAfter: base.Add(3 * time.Second), States: []domain.State{domain.Requested}}); n != 3 {
+			t.Errorf("updated after: %d", n)
+		}
+
+		// Lookup backoff: a checked row leaves the candidate set until the backoff passes.
+		all, err := r.List(ctx, app.ListFilter{})
+		if err != nil || len(all) == 0 {
+			t.Fatal(err)
+		}
+		cut := base.Add(time.Hour)
+		if err := r.MarkChecked(ctx, all[0].ID, cut.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(app.ListFilter{CheckedBefore: cut}); n != len(all)-1 {
+			t.Errorf("checked row still a candidate: %d of %d", n, len(all))
+		}
+		if n := count(app.ListFilter{CheckedBefore: cut.Add(2 * time.Minute)}); n != len(all) {
+			t.Errorf("backoff never expires: %d of %d", n, len(all))
 		}
 
 		// Keyset paging visits every row exactly once, in (updated_at, id) order.

@@ -14,10 +14,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/kwegofx/kwegogo/internal/ledger/app"
-	"github.com/kwegofx/kwegogo/internal/ledger/domain"
-	"github.com/kwegofx/kwegogo/internal/platform/id"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/ledger/app"
+	"github.com/kwegofx/kwegofx/internal/ledger/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 type Store struct{ pool *pgxpool.Pool }
@@ -216,6 +216,40 @@ func (s *Store) JournalExists(ctx context.Context, key string) (bool, error) {
 	var ok bool
 	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ledger.journals WHERE idempotency_key = $1)`, key).Scan(&ok)
 	return ok, err
+}
+
+func (s *Store) JournalLegs(ctx context.Context, key string) ([]domain.Leg, bool, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT e.account_id, e.amount, e.currency, c.exponent
+		FROM ledger.journals j
+		JOIN ledger.entries e ON e.journal_id = j.id
+		JOIN ref.currencies c ON c.code = e.currency
+		WHERE j.idempotency_key = $1 ORDER BY e.id`, key)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var legs []domain.Leg
+	for rows.Next() {
+		var (
+			acc    id.ID
+			amount int64
+			code   string
+			exp    int16
+		)
+		if err := rows.Scan(&acc, &amount, &code, &exp); err != nil {
+			return nil, false, err
+		}
+		if exp < 0 || exp > 4 {
+			return nil, false, fmt.Errorf("ledger: bad exponent %d for %s", exp, code)
+		}
+		cur, err := money.NewCurrency(code, uint8(exp))
+		if err != nil {
+			return nil, false, err
+		}
+		legs = append(legs, domain.Leg{Account: acc, Amount: money.New(amount, cur)})
+	}
+	return legs, len(legs) > 0, rows.Err()
 }
 
 func (s *Store) Balance(ctx context.Context, account id.ID) (money.Money, error) {

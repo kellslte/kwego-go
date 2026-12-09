@@ -18,21 +18,21 @@ These were learned in this codebase's reviews and incidents. **Every one becomes
 
 6. **[enforced]** **Reservation before any provider call**; never debit again on top of a reservation.
 7. **[enforced]** A claim (execution identity) is taken before the call and is server-generated and stable across retries.
-8. **No provider call inside a database transaction.**
+8. **[enforced]** **No provider call inside a database transaction.**
 9. **[enforced]** An uncertain outcome is recorded and reconciled; **never auto-refund a maybe-success**, never blind-retry.
 10. **[enforced]** Only a _pre-submission_ failure may release a reservation, through the idempotent reversal.
 11. **[enforced]** Verification or quote **expiry after submission** never authorises refund, retry or resubmission.
 12. **[enforced]** Late, duplicate or out-of-order webhooks cannot resurrect or overwrite a terminal state.
 13. **[enforced]** Unknown provider statuses fail closed.
-14. Webhooks are verified, archived and de-duplicated before they act.
-15. Idempotency keys are mandatory on mutating money operations and enforced by a constraint.
+14. Webhooks are verified (enforced for payout webhooks), archived and de-duplicated before they act.
+15. **[enforced]** Idempotency keys are mandatory on mutating money operations and enforced by a constraint.
 
 **Policy and safety**
 
 16. **One eligibility chain** decides every money-moving action, with a reason code logged.
-17. **Readiness fails closed**: an enabled row is not operational readiness; missing configuration means not ready.
+17. **[enforced]** (payout providers only) **Readiness fails closed**: an enabled row is not operational readiness; missing configuration means not ready.
 18. Capabilities default to **off**; kill switches exist for every provider and money path.
-19. Money-affecting control changes need four-eyes approval and leave history.
+19. **[enforced]** (payout resolutions only) Money-affecting control changes need four-eyes approval and leave history.
 20. Transaction access approval (super admin) precedes transacting.
 21. Every execution path, not only the happy one, holds the guard: direct calls, alternative routes, retries, workers.
 
@@ -46,6 +46,6 @@ These were learned in this codebase's reviews and incidents. **Every one becomes
 
 **Operations**
 
-27. Reconciliation is a scheduled, first-class process with alerts, not an incident response.
+27. **[enforced]** (payout ledger audit job) Reconciliation is a scheduled, first-class process with alerts, not an incident response.
 28. Every access to production-like systems is explicit and recorded.
 29. Tests that need a database use their own, never a shared one.

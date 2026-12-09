@@ -1,0 +1,147 @@
+// Package bootstrap is the composition root: the one place that knows every
+// concrete type and wires them together. cmd/api and cmd/worker call it; nothing
+// else may import adapters across contexts.
+package bootstrap
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/kwegofx/kwegofx/internal/payout/adapters/provider/httpprovider"
+)
+
+// catalog lists the provider integrations this build contains. ADDING A PROVIDER
+// is one entry here plus its dialect package (see README, "Add a provider").
+var catalog = map[string]struct {
+	Dialect httpprovider.Dialect
+	Events  httpprovider.EventDialect
+}{
+	"reference": {httpprovider.Reference{}, httpprovider.Reference{}},
+}
+
+// ProviderConfig is one enabled provider's connection details.
+type ProviderConfig struct {
+	Name           string
+	BaseURL        string
+	KeyID          string
+	Secret         []byte
+	WebhookSecrets [][]byte
+	AllowInsecure  bool // local sandbox only
+}
+
+// Config is everything the processes read from the environment.
+type Config struct {
+	DatabaseURL string
+	APIAddr     string
+	MetricsAddr string
+	Providers   []ProviderConfig
+	SweepEvery  time.Duration
+	AuditEvery  time.Duration
+	AuditWindow time.Duration
+}
+
+const minSecret = 16
+
+// LoadConfig reads and validates the environment. It never echoes a secret in an error.
+//
+//	KWEGO_DATABASE_URL            required
+//	KWEGO_ADDR                    api listen address            (default 127.0.0.1:8080)
+//	KWEGO_METRICS_ADDR            worker metrics address        (default 127.0.0.1:9100)
+//	KWEGO_SWEEP_EVERY             payout sweep period           (default 15s, minimum 1s)
+//	KWEGO_AUDIT_EVERY             ledger audit period           (default 1h, minimum 1m)
+//	KWEGO_AUDIT_WINDOW            how far back an audit looks   (default 48h)
+//	KWEGO_PROVIDERS               comma list of enabled providers, from the catalog
+//	KWEGO_PROVIDER_<NAME>_BASE_URL, _KEY_ID, _SECRET, _WEBHOOK_SECRETS (comma list), _ALLOW_INSECURE
+func LoadConfig(env func(string) string) (Config, error) {
+	c := Config{
+		DatabaseURL: env("KWEGO_DATABASE_URL"),
+		APIAddr:     or(env("KWEGO_ADDR"), "127.0.0.1:8080"),
+		MetricsAddr: or(env("KWEGO_METRICS_ADDR"), "127.0.0.1:9100"),
+	}
+	if c.DatabaseURL == "" {
+		return Config{}, errors.New("KWEGO_DATABASE_URL is required")
+	}
+	var err error
+	if c.SweepEvery, err = duration(env, "KWEGO_SWEEP_EVERY", 15*time.Second, time.Second); err != nil {
+		return Config{}, err
+	}
+	if c.AuditEvery, err = duration(env, "KWEGO_AUDIT_EVERY", time.Hour, time.Minute); err != nil {
+		return Config{}, err
+	}
+	if c.AuditWindow, err = duration(env, "KWEGO_AUDIT_WINDOW", 48*time.Hour, time.Hour); err != nil {
+		return Config{}, err
+	}
+	for _, name := range split(env("KWEGO_PROVIDERS")) {
+		if _, ok := catalog[name]; !ok {
+			return Config{}, fmt.Errorf("KWEGO_PROVIDERS: %q is not a provider in this build", name)
+		}
+		pre := "KWEGO_PROVIDER_" + strings.ToUpper(name) + "_"
+		p := ProviderConfig{
+			Name: name, BaseURL: env(pre + "BASE_URL"), KeyID: env(pre + "KEY_ID"),
+			Secret: []byte(env(pre + "SECRET")), AllowInsecure: env(pre+"ALLOW_INSECURE") == "true",
+		}
+		for _, s := range split(env(pre + "WEBHOOK_SECRETS")) {
+			p.WebhookSecrets = append(p.WebhookSecrets, []byte(s))
+		}
+		switch {
+		case p.BaseURL == "" || p.KeyID == "":
+			return Config{}, fmt.Errorf("provider %s: %sBASE_URL and %sKEY_ID are required", name, pre, pre)
+		case len(p.Secret) < minSecret:
+			return Config{}, fmt.Errorf("provider %s: %sSECRET must be at least %d characters", name, pre, minSecret)
+		case p.AllowInsecure && !loopback(p.BaseURL):
+			return Config{}, fmt.Errorf("provider %s: %sALLOW_INSECURE is only honoured for a loopback BASE_URL", name, pre)
+		case len(p.WebhookSecrets) == 0:
+			return Config{}, fmt.Errorf("provider %s: %sWEBHOOK_SECRETS is required (a provider that cannot be verified is not enabled)", name, pre)
+		}
+		for _, s := range p.WebhookSecrets {
+			if len(s) < minSecret {
+				return Config{}, fmt.Errorf("provider %s: every webhook secret must be at least %d characters", name, minSecret)
+			}
+		}
+		c.Providers = append(c.Providers, p)
+	}
+	return c, nil
+}
+
+func or(v, d string) string {
+	if v == "" {
+		return d
+	}
+	return v
+}
+
+func split(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func duration(env func(string) string, key string, def, min time.Duration) (time.Duration, error) {
+	v := env(key)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < min {
+		return 0, fmt.Errorf("%s must be a duration of at least %s", key, min)
+	}
+	return d, nil
+}
+
+// loopback reports whether the URL points at this machine; plain http is only ever allowed there.
+func loopback(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname()) // a name such as "localhost" is not trusted without resolving it
+	return ip != nil && ip.IsLoopback()
+}

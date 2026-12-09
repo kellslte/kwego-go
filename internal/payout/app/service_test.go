@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kwegofx/kwegogo/internal/payout/adapters/provider/fake"
-	"github.com/kwegofx/kwegogo/internal/payout/app"
-	"github.com/kwegofx/kwegogo/internal/payout/domain"
-	"github.com/kwegofx/kwegogo/internal/platform/clock"
-	"github.com/kwegofx/kwegogo/internal/platform/id"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/payout/adapters/provider/fake"
+	"github.com/kwegofx/kwegofx/internal/payout/app"
+	"github.com/kwegofx/kwegofx/internal/payout/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/clock"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 var (
@@ -35,20 +35,21 @@ type env struct {
 	party id.ID
 	ben   id.ID
 	ids   id.V7
+	res   *memResolutions
 }
 
 const funded = 10_000 // wallet starts with GBP 100.00
 
 func newEnv(t *testing.T) *env {
 	e := &env{t: t, repo: newMemRepo(), led: newMemLedger(), prov: fake.New(), clk: clock.NewFixed(t0),
-		elig: &eligibility{}, bens: &beneficiaries{m: map[id.ID]app.Beneficiary{}}, qs: quotes{}}
+		res: newMemResolutions(), elig: &eligibility{}, bens: &beneficiaries{m: map[id.ID]app.Beneficiary{}}, qs: quotes{}}
 	e.party, e.ben = e.ids.New(), e.ids.New()
 	e.led.wallet[e.party] = funded
 	e.bens.m[e.ben] = app.Beneficiary{ID: e.ben, Party: e.party, Verified: true,
 		Destination: app.Destination{BankCode: "000000", AccountNumber: "12345678", AccountName: "A Person", Country: "GB"}}
 	e.svc = app.NewService(app.Deps{
 		Repo: e.repo, Ledger: e.led, Providers: fake.Registry{"fake": e.prov}, Quotes: e.qs, Beneficiary: e.bens,
-		Eligibility: e.elig, Clock: e.clk, IDs: e.ids,
+		Eligibility: e.elig, Clock: e.clk, IDs: e.ids, Resolutions: e.res,
 		Config: app.Config{SubmitTimeout: 2 * time.Second, StaleSubmitting: 2 * time.Minute},
 	})
 	return e
@@ -57,13 +58,14 @@ func newEnv(t *testing.T) *env {
 func (e *env) withConfig(c app.Config) {
 	e.svc = app.NewService(app.Deps{
 		Repo: e.repo, Ledger: e.led, Providers: fake.Registry{"fake": e.prov}, Quotes: e.qs, Beneficiary: e.bens,
-		Eligibility: e.elig, Clock: e.clk, IDs: e.ids, Config: c,
+		Eligibility: e.elig, Clock: e.clk, IDs: e.ids, Resolutions: e.res, Config: c,
 	})
 }
 
 func (e *env) quote(amount int64) id.ID {
 	q := app.Quote{ID: e.ids.New(), Party: e.party, Beneficiary: e.ben, Amount: money.New(amount, gbp),
 		Provider: "fake", ExpiresAt: t0.Add(10 * time.Minute)}
+	q.Fee = money.New(0, gbp)
 	e.qs[q.ID] = q
 	return q.ID
 }
@@ -107,7 +109,7 @@ func TestHappyPathReservesSubmitsAndSettles(t *testing.T) {
 		t.Fatalf("provider called %d times", e.prov.Calls(p.ClaimKey))
 	}
 
-	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{ClaimKey: p.ClaimKey, Settled: true}); err != nil {
+	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true}); err != nil {
 		t.Fatal(err)
 	}
 	e.wantState(p.ID, domain.Settled)
@@ -305,7 +307,7 @@ func TestLateOrDuplicateProviderEventsCannotResurrectOrDoubleApply(t *testing.T)
 	e.wantState(failed.ID, domain.Reversed)
 
 	// A late "settled" for a payout we already failed and refunded: refused, state untouched.
-	err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{ClaimKey: failed.ClaimKey, Settled: true})
+	err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: failed.ClaimKey, Settled: true})
 	if !errors.Is(err, app.ErrConflictingOutcome) {
 		t.Fatalf("late settle after failure: %v", err)
 	}
@@ -316,7 +318,7 @@ func TestLateOrDuplicateProviderEventsCannotResurrectOrDoubleApply(t *testing.T)
 	e.prov.SetMode(fake.Accept)
 	ok := e.reserved(500)
 	_ = e.svc.SubmitPayout(ctx, ok.ID)
-	ev := app.ProviderEvent{ClaimKey: ok.ClaimKey, Settled: true}
+	ev := app.ProviderEvent{Provider: "fake", ClaimKey: ok.ClaimKey, Settled: true}
 	for i := 0; i < 3; i++ {
 		if err := e.svc.ApplyProviderEvent(ctx, ev); err != nil {
 			t.Fatalf("duplicate %d: %v", i, err)
@@ -324,12 +326,12 @@ func TestLateOrDuplicateProviderEventsCannotResurrectOrDoubleApply(t *testing.T)
 	}
 	e.wantMoney(funded-500, 0, 500)
 	// And a "failed" after settlement is a conflict, not a refund.
-	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{ClaimKey: ok.ClaimKey}); !errors.Is(err, app.ErrConflictingOutcome) {
+	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: ok.ClaimKey}); !errors.Is(err, app.ErrConflictingOutcome) {
 		t.Fatalf("failure after settlement: %v", err)
 	}
 	e.wantMoney(funded-500, 0, 500)
 	// An unknown claim key is reported, not guessed at.
-	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{ClaimKey: "nope", Settled: true}); !errors.Is(err, app.ErrNotFound) {
+	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: "nope", Settled: true}); !errors.Is(err, app.ErrNotFound) {
 		t.Fatalf("unknown claim: %v", err)
 	}
 }
@@ -399,7 +401,7 @@ func TestLedgerEffectSurvivesCrashAndIsPostedOnce(t *testing.T) {
 	_ = e.svc.SubmitPayout(ctx, p.ID)
 
 	e.led.failOnce["settle"] = errBoom
-	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{ClaimKey: p.ClaimKey, Settled: true}); !errors.Is(err, errBoom) {
+	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true}); !errors.Is(err, errBoom) {
 		t.Fatalf("got %v", err)
 	}
 	got, _ := e.repo.Get(ctx, p.ID)
@@ -453,7 +455,7 @@ func TestExpiryAfterSubmissionDoesNotAffectSettlement(t *testing.T) {
 	p := e.reserved(600)
 	_ = e.svc.SubmitPayout(ctx, p.ID)
 	e.clk.Advance(48 * time.Hour)
-	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{ClaimKey: p.ClaimKey, Settled: true}); err != nil {
+	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true}); err != nil {
 		t.Fatal(err)
 	}
 	e.wantState(p.ID, domain.Settled)
@@ -643,7 +645,7 @@ func TestRetriesHealJournalsOwedAfterACrash(t *testing.T) {
 	p := e.reserved(1200)
 	_ = e.svc.SubmitPayout(ctx, p.ID)
 	e.led.failOnce["settle"] = errBoom
-	ev := app.ProviderEvent{ClaimKey: p.ClaimKey, Settled: true}
+	ev := app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true}
 	if err := e.svc.ApplyProviderEvent(ctx, ev); !errors.Is(err, errBoom) {
 		t.Fatalf("got %v", err)
 	}
@@ -880,7 +882,7 @@ func TestSweepDoesNotCountWorkItDidNotDo(t *testing.T) {
 	p := e.reserved(1200)
 	_ = e.svc.SubmitPayout(ctx, p.ID)
 	e.led.failOnce["settle"] = errBoom
-	_ = e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{ClaimKey: p.ClaimKey, Settled: true})
+	_ = e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true})
 	if r := e.svc.Sweep(ctx); r.LedgerFinished != 1 || r.Errors != 0 {
 		t.Fatalf("%+v", r)
 	}
@@ -978,4 +980,177 @@ func TestVanishedQuoteRejectsAnUnpostedReservation(t *testing.T) {
 	e.svc.Sweep(ctx)
 	e.wantState(p.ID, domain.Rejected)
 	e.wantMoney(funded, 0, 0)
+}
+
+// Security review: a verified event from one provider must not move another provider's payout.
+func TestEventFromAnotherProviderIsRefused(t *testing.T) {
+	e := newEnv(t)
+	p := e.reserved(800)
+	_ = e.svc.SubmitPayout(ctx, p.ID)
+	for _, prov := range []string{"", "other"} {
+		err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: prov, ClaimKey: p.ClaimKey, Settled: true, Reference: "x"})
+		if !errors.Is(err, app.ErrProviderMismatch) {
+			t.Fatalf("provider %q: %v", prov, err)
+		}
+	}
+	e.wantState(p.ID, domain.Submitted)
+	e.wantMoney(funded-800, 800, 0)
+}
+
+// Security review: a lookup that names nothing is not proof of anything.
+func TestNamelessLookupAnswerChangesNothing(t *testing.T) {
+	e := newEnv(t)
+	e.prov.SetMode(fake.AcceptNoReference)
+	p := e.reserved(900)
+	_ = e.svc.SubmitPayout(ctx, p.ID)
+	e.wantState(p.ID, domain.Uncertain)
+	e.prov.BlankReferences(true)
+	e.svc.Sweep(ctx)
+	e.wantState(p.ID, domain.Uncertain)
+	e.prov.Settle(p.ClaimKey)
+	e.clk.Advance(hour)
+	e.svc.Sweep(ctx)
+	e.wantState(p.ID, domain.Uncertain) // "settled" with no reference: still not recorded
+	e.wantMoney(funded-900, 900, 0)
+}
+
+func TestSynchronousAnswerContradictingAWebhookIsReported(t *testing.T) {
+	e := newEnv(t)
+	e.prov.SetMode(fake.Reject)
+	p := e.reserved(600)
+	e.prov.Hook = func() { // a webhook settles the payout while Submit is still in flight
+		e.prov.Hook = nil
+		if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true, Reference: "w"}); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := e.svc.SubmitPayout(ctx, p.ID); !errors.Is(err, app.ErrConflictingOutcome) {
+		t.Fatalf("err = %v", err)
+	}
+	e.wantState(p.ID, domain.Settled) // the webhook's answer stands; nothing is refunded
+}
+
+func TestSweepAsksAboutAPendingPayoutOncePerBackoff(t *testing.T) {
+	e := newEnv(t)
+	p := e.reserved(700)
+	_ = e.svc.SubmitPayout(ctx, p.ID)
+	e.clk.Advance(hour)
+	e.svc.Sweep(ctx)
+	first := e.prov.Lookups()
+	if first != 1 {
+		t.Fatalf("lookups = %d", first)
+	}
+	e.clk.Advance(time.Minute)
+	e.svc.Sweep(ctx)
+	if e.prov.Lookups() != first {
+		t.Fatal("asked again inside the backoff")
+	}
+	e.clk.Advance(10 * time.Minute)
+	e.svc.Sweep(ctx)
+	if e.prov.Lookups() != first+1 {
+		t.Fatal("never asked again after the backoff")
+	}
+}
+
+func TestStuckUncertainIsCountedEvenWhileBackedOff(t *testing.T) {
+	e := newEnv(t)
+	e.prov.SetMode(fake.TimeoutLost)
+	p := e.reserved(500)
+	_ = e.svc.SubmitPayout(ctx, p.ID)
+	e.clk.Advance(2 * hour)
+	if r := e.svc.Sweep(ctx); r.StuckUncertain != 1 {
+		t.Fatalf("%+v", r)
+	}
+	e.clk.Advance(time.Minute) // inside the backoff: no lookup, still counted
+	if r := e.svc.Sweep(ctx); r.StuckUncertain != 1 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func (e *env) quoteWithFee(amount, fee int64) id.ID {
+	q := e.quote(amount)
+	v := e.qs[q]
+	v.Fee = money.New(fee, gbp)
+	e.qs[q] = v
+	return q
+}
+
+func TestFeeIsDebitedWithTheAmountAndEarnedOnSettlement(t *testing.T) {
+	e := newEnv(t)
+	p, err := e.svc.RequestPayout(ctx, e.party, e.quoteWithFee(1000, 50))
+	if err != nil || p.State != domain.Reserved {
+		t.Fatalf("%v %s", err, p.State)
+	}
+	e.wantMoney(funded-1050, 1050, 0)
+	_ = e.svc.SubmitPayout(ctx, p.ID)
+	if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true, Reference: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	e.wantMoney(funded-1050, 0, 1000) // the provider's share
+	e.led.mu.Lock()
+	fees := e.led.fees
+	e.led.mu.Unlock()
+	if fees != 50 {
+		t.Fatalf("fee revenue = %d", fees)
+	}
+}
+
+func TestFeeCountsTowardSufficientFunds(t *testing.T) {
+	e := newEnv(t)
+	e.led.wallet[e.party] = 1040 // covers the amount, not amount + fee
+	p, err := e.svc.RequestPayout(ctx, e.party, e.quoteWithFee(1000, 50))
+	if !errors.Is(err, app.ErrInsufficientFunds) || p.State != domain.Rejected {
+		t.Fatalf("%v %s", err, p.State)
+	}
+	e.wantMoney(1040, 0, 0)
+}
+
+func TestAFailedPayoutReturnsAmountAndFee(t *testing.T) {
+	e := newEnv(t)
+	e.prov.SetMode(fake.Reject)
+	p, _ := e.svc.RequestPayout(ctx, e.party, e.quoteWithFee(1000, 50))
+	_ = e.svc.SubmitPayout(ctx, p.ID)
+	e.wantState(p.ID, domain.Reversed)
+	e.wantMoney(funded, 0, 0)
+	if e.led.fees != 0 {
+		t.Fatal("a failed payout earned a fee")
+	}
+}
+
+func TestVerifyLedgerFindsDriftAndOnlyDrift(t *testing.T) {
+	e := newEnv(t)
+	ok := e.reserved(300)
+	_ = e.svc.SubmitPayout(ctx, ok.ID)
+	_ = e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: ok.ClaimKey, Settled: true, Reference: "r"})
+	e.prov.SetMode(fake.Reject)
+	failed := e.reserved(200)
+	_ = e.svc.SubmitPayout(ctx, failed.ID)
+	e.wantState(failed.ID, domain.Reversed)
+	rejected, _ := e.svc.RequestPayout(ctx, e.party, e.quote(funded*10))
+	_ = rejected
+	e.clk.Advance(hour) // past the stale-holder window, so the rejection's journal check is done
+	e.svc.Sweep(ctx)
+
+	if r := e.svc.VerifyLedger(ctx, time.Time{}); r.Discrepancies != 0 || r.Errors != 0 || r.Checked != 3 {
+		t.Fatalf("clean books reported drift: %+v", r)
+	}
+	// A settled payout whose settle journal has the wrong legs.
+	e.led.mu.Lock()
+	e.led.corrupt[ok.ID.String()+":settle"] = true
+	e.led.mu.Unlock()
+	if r := e.svc.VerifyLedger(ctx, time.Time{}); r.Discrepancies != 1 {
+		t.Fatalf("wrong legs not found: %+v", r)
+	}
+	// A payout row that says "settled" while the ledger holds a release instead.
+	e.led.mu.Lock()
+	e.led.corrupt = map[string]bool{}
+	delete(e.led.posted, ok.ID.String()+":settle")
+	e.led.mu.Unlock()
+	if r := e.svc.VerifyLedger(ctx, time.Time{}); r.Discrepancies != 1 {
+		t.Fatalf("missing journal not found: %+v", r)
+	}
+	// The window works: nothing changed since the future.
+	if r := e.svc.VerifyLedger(ctx, t0.Add(48*time.Hour)); r.Checked != 0 {
+		t.Fatalf("%+v", r)
+	}
 }

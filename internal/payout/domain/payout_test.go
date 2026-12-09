@@ -2,11 +2,12 @@ package domain
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
-	"github.com/kwegofx/kwegogo/internal/platform/id"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 var (
@@ -17,7 +18,7 @@ var (
 
 func newPayout(t *testing.T) Payout {
 	t.Helper()
-	p, err := New(gen.New(), gen.New(), gen.New(), gen.New(), money.New(5000, gbp), "fake", t0)
+	p, err := New(gen.New(), gen.New(), gen.New(), gen.New(), money.New(5000, gbp), money.New(75, gbp), "fake", t0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,20 +169,32 @@ func TestLedgerDoneTracksPendingJournals(t *testing.T) {
 
 func TestNewValidatesAndDerivesClaimKey(t *testing.T) {
 	pid := gen.New()
-	p, err := New(pid, gen.New(), gen.New(), gen.New(), money.New(1, gbp), "fake", t0)
+	p, err := New(pid, gen.New(), gen.New(), gen.New(), money.New(1, gbp), money.New(0, gbp), "fake", t0)
 	if err != nil || p.ClaimKey != "kwego-po-"+pid.String() || p.State != Requested {
 		t.Fatalf("%v %+v", err, p)
 	}
 	bad := []func() (Payout, error){
 		func() (Payout, error) {
-			return New(pid, gen.New(), gen.New(), gen.New(), money.New(0, gbp), "fake", t0)
+			return New(pid, gen.New(), gen.New(), gen.New(), money.New(0, gbp), money.New(0, gbp), "fake", t0)
 		},
 		func() (Payout, error) {
-			return New(pid, gen.New(), gen.New(), gen.New(), money.New(-5, gbp), "fake", t0)
+			return New(pid, gen.New(), gen.New(), gen.New(), money.New(-5, gbp), money.New(0, gbp), "fake", t0)
 		},
-		func() (Payout, error) { return New(pid, gen.New(), gen.New(), gen.New(), money.New(5, gbp), "", t0) },
 		func() (Payout, error) {
-			return New(id.ID{}, gen.New(), gen.New(), gen.New(), money.New(5, gbp), "fake", t0)
+			return New(pid, gen.New(), gen.New(), gen.New(), money.New(5, gbp), money.New(0, gbp), "", t0)
+		},
+		func() (Payout, error) {
+			return New(id.ID{}, gen.New(), gen.New(), gen.New(), money.New(5, gbp), money.New(0, gbp), "fake", t0)
+		},
+		func() (Payout, error) { // a negative fee
+			return New(pid, gen.New(), gen.New(), gen.New(), money.New(5, gbp), money.New(-1, gbp), "fake", t0)
+		},
+		func() (Payout, error) { // a fee in another currency
+			eur, _ := money.NewCurrency("EUR", 2)
+			return New(pid, gen.New(), gen.New(), gen.New(), money.New(5, gbp), money.New(1, eur), "fake", t0)
+		},
+		func() (Payout, error) { // amount + fee overflows
+			return New(pid, gen.New(), gen.New(), gen.New(), money.New(math.MaxInt64, gbp), money.New(1, gbp), "fake", t0)
 		},
 	}
 	for i, f := range bad {

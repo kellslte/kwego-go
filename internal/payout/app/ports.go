@@ -8,9 +8,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/kwegofx/kwegogo/internal/payout/domain"
-	"github.com/kwegofx/kwegogo/internal/platform/id"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/payout/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 var (
@@ -33,6 +33,16 @@ var (
 	// ErrConflictingOutcome: the provider reported an outcome that contradicts
 	// the recorded final state. Nothing is changed; a human must reconcile.
 	ErrConflictingOutcome = errors.New("payout: provider outcome conflicts with recorded state")
+	// ErrProviderMismatch: an event named a different provider than the payout's own,
+	// or none. A verified event from provider A must never move a payout of provider B.
+	ErrProviderMismatch = errors.New("payout: event provider does not match the payout's provider")
+
+	// Staff resolutions.
+	ErrForbidden          = errors.New("payout: not permitted")
+	ErrNotResolvable      = errors.New("payout: payout is not in a state this resolution applies to")
+	ErrResolutionNotFound = errors.New("payout: resolution not found")
+	ErrResolutionOpen     = errors.New("payout: an open resolution already exists for this payout")
+	ErrStaffFlowDisabled  = errors.New("payout: staff resolutions are not configured")
 )
 
 // ActionPayout is the action name the eligibility policy is asked about.
@@ -45,13 +55,14 @@ type Eligibility interface {
 	Check(ctx context.Context, party id.ID, action string) error
 }
 
-// Quote is a server-priced, time-limited offer. The amount is what is debited.
-// ponytail: fees are not separate yet; add fee legs when the pricing context exists.
+// Quote is a server-priced, time-limited offer. The provider receives Amount;
+// the customer's wallet is debited Amount + Fee. Both come from the server.
 type Quote struct {
 	ID          id.ID
 	Party       id.ID
 	Beneficiary id.ID
 	Amount      money.Money
+	Fee         money.Money // same currency as Amount; zero means no fee
 	Provider    string
 	ExpiresAt   time.Time
 }
@@ -91,6 +102,9 @@ type Repository interface {
 	GetByQuote(ctx context.Context, quote id.ID) (domain.Payout, error)
 	GetByClaimKey(ctx context.Context, claimKey string) (domain.Payout, error)
 	Save(ctx context.Context, before, after domain.Payout) error
+	// MarkChecked records that the provider was asked about this payout at `at`. It is
+	// bookkeeping for sweep backoff only: no version bump, no state change.
+	MarkChecked(ctx context.Context, payout id.ID, at time.Time) error
 	List(ctx context.Context, f ListFilter) ([]domain.Payout, error)
 }
 
@@ -98,7 +112,10 @@ type Repository interface {
 type ListFilter struct {
 	States        []domain.State
 	LedgerPending bool      // only payouts whose settle/release/reverse journal is not yet posted
+	Parked        bool      // only payouts whose returned funds sit in suspense
 	UpdatedBefore time.Time // only payouts untouched since then
+	UpdatedAfter  time.Time // only payouts changed since then (reconciliation windows)
+	CheckedBefore time.Time // only payouts never looked up, or not since then (sweep backoff)
 	After         *Cursor   // keyset: continue after this row, so a pass can page past rows that make no progress
 	Limit         int
 }
@@ -109,12 +126,51 @@ type Cursor struct {
 	ID        id.ID
 }
 
+// ResolutionRepository persists staff resolutions. Save is optimistic, as for payouts.
+type ResolutionRepository interface {
+	// Insert stores r, or returns ErrResolutionOpen if the payout already has an open one.
+	Insert(ctx context.Context, r domain.Resolution) error
+	Get(ctx context.Context, resolution id.ID) (domain.Resolution, error) // ErrResolutionNotFound
+	Save(ctx context.Context, before, after domain.Resolution) error      // ErrConcurrentUpdate
+	// ByStatus lists up to limit resolutions in a status, oldest first.
+	ByStatus(ctx context.Context, status domain.ResolutionStatus, limit int) ([]domain.Resolution, error)
+}
+
 // LedgerRef identifies the money movement of one payout.
 type LedgerRef struct {
 	Payout   id.ID
 	Party    id.ID
 	Provider string
-	Amount   money.Money
+	Amount   money.Money // what the provider receives
+	Fee      money.Money // the platform fee; the wallet is debited Amount + Fee
+	// Return is where the payout's return journal went (see domain.ReturnRoute).
+	// It tells verification which legs the release journal should have.
+	Return domain.ReturnRoute
+}
+
+// Total is what leaves the customer's wallet.
+func (r LedgerRef) Total() (money.Money, error) {
+	if r.Fee == (money.Money{}) {
+		return r.Amount, nil // an unset fee means no fee
+	}
+	return r.Amount.Add(r.Fee)
+}
+
+// Step names one journal of a payout.
+type Step string
+
+const (
+	StepReserve Step = "reserve"
+	StepSettle  Step = "settle"
+	StepRelease Step = "release"
+	// StepSuspenseRelease moves parked funds from suspense to the customer's wallet.
+	StepSuspenseRelease Step = "suspense_release"
+)
+
+// Posting is what the ledger actually holds for one step of a payout.
+type Posting struct {
+	Posted     bool // a journal exists under this step's key
+	Consistent bool // and its legs are exactly what the payout's amounts require
 }
 
 // Ledger is the payout context's view of the ledger. Every method is idempotent
@@ -122,10 +178,19 @@ type LedgerRef struct {
 type Ledger interface {
 	Reserve(ctx context.Context, r LedgerRef) error // wallet -> in-flight; ErrInsufficientFunds
 	Settle(ctx context.Context, r LedgerRef) error  // in-flight -> provider clearing
-	Release(ctx context.Context, r LedgerRef) error // in-flight -> wallet
+	// Release returns the funds: in-flight -> wallet, or, when the customer's wallet
+	// cannot take them (frozen or closed), in-flight -> suspense. The route is reported
+	// so the payout can record that the customer is not yet whole.
+	Release(ctx context.Context, r LedgerRef) (domain.ReturnRoute, error)
+	// ReleaseSuspense moves parked funds to the wallet. ErrWalletUnavailable while it
+	// still cannot take them.
+	ReleaseSuspense(ctx context.Context, r LedgerRef) error
 	// Reserved reports whether this payout's reservation journal was ever posted.
 	// It is how a payout rejected over a late-posted reservation is unwound.
 	Reserved(ctx context.Context, r LedgerRef) (bool, error)
+	// Verify compares what was posted for a step with what the payout requires.
+	// It is read-only and is how reconciliation detects drift.
+	Verify(ctx context.Context, r LedgerRef, step Step) (Posting, error)
 }
 
 // Outcome is what a provider call or lookup concluded. The zero value is

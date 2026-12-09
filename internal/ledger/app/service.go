@@ -6,9 +6,9 @@ import (
 	"context"
 	"errors"
 
-	"github.com/kwegofx/kwegogo/internal/ledger/domain"
-	"github.com/kwegofx/kwegogo/internal/platform/id"
-	"github.com/kwegofx/kwegogo/internal/platform/money"
+	"github.com/kwegofx/kwegofx/internal/ledger/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 var (
@@ -36,6 +36,7 @@ type Store interface {
 	Balance(ctx context.Context, account id.ID) (money.Money, error)
 	FindAccount(ctx context.Context, party *id.ID, kind domain.AccountKind, currency string, label string) (id.ID, error)
 	JournalExists(ctx context.Context, idempotencyKey string) (bool, error)
+	JournalLegs(ctx context.Context, idempotencyKey string) ([]domain.Leg, bool, error)
 }
 
 // Types other contexts need to talk to the ledger. They are aliases so that
@@ -97,6 +98,12 @@ func (s *Service) FindAccount(ctx context.Context, party *id.ID, kind AccountKin
 // JournalExists reports whether a journal with this idempotency key was posted.
 func (s *Service) JournalExists(ctx context.Context, idempotencyKey string) (bool, error) {
 	return s.store.JournalExists(ctx, idempotencyKey)
+}
+
+// JournalLegs returns the legs actually posted under an idempotency key, for
+// reconciliation. found is false when no such journal exists.
+func (s *Service) JournalLegs(ctx context.Context, idempotencyKey string) (legs []Leg, found bool, err error) {
+	return s.store.JournalLegs(ctx, idempotencyKey)
 }
 
 func (s *Service) Balance(ctx context.Context, account id.ID) (money.Money, error) {

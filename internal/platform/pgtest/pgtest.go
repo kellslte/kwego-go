@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/kwegofx/kwegogo/db"
+	"github.com/kwegofx/kwegofx/db"
 )
 
 // New creates a fresh, fully migrated database and returns a pool to it.

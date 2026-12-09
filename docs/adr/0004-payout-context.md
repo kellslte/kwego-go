@@ -51,13 +51,14 @@ A crash between the two leaves something the sweeper finishes. Every ledger jour
 
 ## Gates before any live money
 
-None of these block the contract-tested code; all block connecting a real provider.
+Status after ADR 0005. Closed items stay listed so the history is visible.
 
-1. A staff flow (four-eyes) for permanently `uncertain` payouts and for reversals blocked by a frozen wallet, with a suspense account so a refund is never silently dropped.
-2. A consumer for `SweepResult` (metrics and paging) and a scheduled worker job that runs `Sweep`.
-3. Fees as separate ledger legs, with their own reconciliation.
-4. A real provider adapter that passes `providertest` against the provider's sandbox, with claim keys verified to be honoured as idempotency keys by that provider.
-5. Owner confirmation of the interpretation of "IEEE standards" (ADR 0003) and the scope decisions in ADR 0002.
-6. Before a webhook handler exists: `ProviderEvent` must carry the verified provider identity and `ApplyProviderEvent` must refuse an event whose provider is not the payout's own.
-7. Sweep fairness for open payouts: rows that stay legitimately `submitted` or `uncertain` keep their `updated_at`, so past `SweepMaxPerStep` of them they can crowd out newer ones. Add a per-payout `last_checked_at` (also gives lookup backoff) before volume makes this real.
-8. `record` treats a synchronous provider answer that contradicts a state a webhook already wrote as "newer state wins" without raising `ErrConflictingOutcome`; surface it the way `ApplyProviderEvent` does.
+1. ~~Staff flow and suspense~~ **Closed in code** (ADR 0005): four-eyes resolutions and a suspense return route. **Open:** HTTP and authentication exposure, which waits for the auth context.
+2. ~~Sweep consumer and scheduled job~~ **Closed**: `schedule.Sweep`, metrics, `docs/operations.md`.
+3. ~~Fees as separate ledger legs with reconciliation~~ **Closed**: `Fee`, `plan()` legs, `VerifyLedger`, the `Audit` job.
+4. **Open.** A real provider adapter that passes `providertest` against the provider's sandbox, with claim keys verified to be honoured as idempotency keys by that provider. The HTTP adapter kit and `Reference` dialect exist; no vendor dialect does.
+5. **Open.** Owner confirmation of the interpretation of "IEEE standards" (ADR 0003) and the scope decisions in ADR 0002.
+6. ~~Provider identity on events~~ **Closed**: the webhook stamps `ProviderEvent.Provider` from the verifying endpoint; a mismatch is `ErrProviderMismatch`.
+7. ~~Sweep fairness~~ **Closed**: `checked_at` backoff, keyset paging, `MarkChecked`.
+8. ~~Contradicting synchronous answers~~ **Closed**: `record` raises `ErrConflictingOutcome`.
+9. **Open.** Quotes, beneficiaries and eligibility contexts do not exist; `bootstrap.Ports` wires fail-closed stubs that refuse to move money.

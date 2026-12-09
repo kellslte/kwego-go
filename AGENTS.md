@@ -1,12 +1,12 @@
-# AGENTS.md — KwegoGo Project Instructions
+# AGENTS.md — KwegoFx Project Instructions
 
 ## Purpose
 
-This file defines how coding agents must work inside the KwegoGo repository. KwegoGo is the ground-up Go and PostgreSQL rebuild of the KweGo financial technology platform. Authentication, payments, wallets, the ledger, transactions, KYC, customer data, infrastructure and deployment code are security-sensitive.
+This file defines how coding agents must work inside the KwegoFx repository. KwegoFx is the ground-up Go and PostgreSQL rebuild of the KweGo financial technology platform. Authentication, payments, wallets, the ledger, transactions, KYC, customer data, infrastructure and deployment code are security-sensitive.
 
 These instructions apply to the whole repository unless a more specific `AGENTS.md` exists in a subdirectory. `CLAUDE.md` supplements this file with build standards; read both.
 
-Status: scaffold. It is not in production and is not connected to the legacy PHP application (`KwegoFx/kwego`) or any of its data.
+Status: pre-production (payout context built, no live provider). It is not in production and is not connected to the legacy PHP application (`KwegoFx/kwego`) or any of its data.
 
 ## Core Principle
 
@@ -72,7 +72,7 @@ Rules:
 - Check configuration presence without revealing values:
 
 ```go
-os.Getenv("DATABASE_URL") != "" // safe
+os.Getenv("KWEGO_DATABASE_URL") != "" // safe
 ```
 
 Unsafe: printing `os.Environ()`, a whole config struct, or a DSN.
@@ -88,7 +88,7 @@ Expected local settings:
 ```env
 KWEGO_ENV=local
 KWEGO_ADDR=127.0.0.1:8080
-DATABASE_URL=postgres://kwego:CHANGE_ME@127.0.0.1:5432/kwego_local?sslmode=disable
+KWEGO_DATABASE_URL=postgres://kwego:CHANGE_ME@127.0.0.1:5432/kwego_local?sslmode=disable
 KWEGO_TEST_DSN=postgres://postgres:<local throwaway>@127.0.0.1:55432/postgres?sslmode=disable
 ```
 
@@ -150,7 +150,7 @@ Safe workflow for credentials: the agent identifies the variable names from the 
 
 ## Outbound Communication Safety
 
-Local development must not contact real customers. Do not send real emails, SMS, OTPs, push notifications, WhatsApp messages, payment notifications, KYC requests or password-reset links. Do not start the `worker` against any real provider; until adapters exist it is an empty shell.
+Local development must not contact real customers. Do not send real emails, SMS, OTPs, push notifications, WhatsApp messages, payment notifications, KYC requests or password-reset links. Do not start the `worker` against any real provider; only the `reference` provider (local sandbox) exists; a new provider follows the README "Add a provider" guide.
 
 ## Repository and Git Rules
 

@@ -1,4 +1,4 @@
-// Command migrate applies pending SQL migrations to DATABASE_URL.
+// Command migrate applies pending SQL migrations to KWEGO_DATABASE_URL.
 package main
 
 import (
@@ -8,13 +8,13 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/kwegofx/kwegogo/db"
+	"github.com/kwegofx/kwegofx/db"
 )
 
 func main() {
-	url := os.Getenv("DATABASE_URL")
+	url := os.Getenv("KWEGO_DATABASE_URL")
 	if url == "" {
-		slog.Error("DATABASE_URL is required")
+		slog.Error("KWEGO_DATABASE_URL is required")
 		os.Exit(2)
 	}
 	ctx := context.Background()

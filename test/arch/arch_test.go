@@ -21,7 +21,7 @@ import (
 	"testing"
 )
 
-const module = "github.com/kwegofx/kwegogo"
+const module = "github.com/kwegofx/kwegofx"
 
 var bannedInCore = []string{"net/http", "math/rand", "database/sql", "github.com/jackc/", "github.com/lib/pq"}
 
