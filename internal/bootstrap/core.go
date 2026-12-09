@@ -98,6 +98,20 @@ func BuildCore(ctx context.Context, pool *pgxpool.Pool, cfg Config, log *slog.Lo
 		return nil, err
 	}
 	authz := staffAuthorizer{staff}
+	// Explicit providers (tests) win; otherwise build what the environment configured.
+	cfgd, err := cfg.Vendors.providers()
+	if err != nil {
+		return nil, fmt.Errorf("vendors: %w", err)
+	}
+	if pv.KYC == nil {
+		pv.KYC = cfgd.KYC
+	}
+	if pv.Screener == nil {
+		pv.Screener = cfgd.Screener
+	}
+	if pv.Sender == nil {
+		pv.Sender = cfgd.Sender
+	}
 	if pv.KYC == nil {
 		pv.KYC = unwired.KYC{}
 	}
@@ -152,6 +166,18 @@ func BuildCore(ctx context.Context, pool *pgxpool.Pool, cfg Config, log *slog.Lo
 	if _, unwired := pv.Sender.(notify.Unwired); unwired {
 		log.Warn("no email/SMS sender is wired: verification codes are dropped after the retry cap")
 	}
+	if cfg.Vendors.SMTP != nil && cfg.Vendors.Twilio == nil {
+		log.Warn("no SMS sender is wired: phone verification codes will not be delivered")
+	}
+	if cfg.Vendors.Twilio != nil && cfg.Vendors.SMTP == nil {
+		log.Warn("no email sender is wired: email verification codes will not be delivered")
+	}
+	if cfg.Vendors.Dojah == nil {
+		log.Warn("no Nigerian KYC provider is wired: Nigerian cases wait as submitted")
+	}
+	if cfg.Vendors.Didit == nil {
+		log.Warn("no international KYC provider is wired: non-Nigerian cases wait as submitted")
+	}
 
 	elig := eligapp.New(eligapp.Deps{
 		Accounts: eligAccounts{ident}, Compliance: eligCompliance{compliance}, Controls: controls,
@@ -159,7 +185,7 @@ func BuildCore(ctx context.Context, pool *pgxpool.Pool, cfg Config, log *slog.Lo
 	})
 	return &Core{
 		Identity: ident, Staff: staff, Approval: approval, Controls: controls, Compliance: compliance, Eligibility: elig,
-		relay: notify.Relay{Store: outbox.New(pool), Keys: keys, Sender: pv.Sender, Clock: clk},
+		relay: notify.Relay{Store: outbox.New(pool), Keys: keys, Sender: pv.Sender, Clock: clk, Log: log},
 	}, nil
 }
 

@@ -20,6 +20,8 @@ var (
 	ErrNotWired   = errors.New("compliance: provider is not connected")
 	ErrUnknown    = errors.New("compliance: unrecognised provider answer")
 	ErrNotBlocked = errors.New("compliance: the party is not blocked")
+	// ErrScreeningManual is what a Screener returns when it cannot screen this party and a person must.
+	ErrScreeningManual = errors.New("compliance: screening for this party is manual")
 )
 
 // staleApproval is permanent: the approval was for an earlier block and must not lift this one.
@@ -47,13 +49,25 @@ const (
 type Result struct {
 	Outcome domain.Outcome
 	Reason  string // a code from the provider, no personal data
+	// Session and ActionURL are set by hosted providers while Outcome is Pending.
+	Session   string
+	ActionURL string
+}
+
+// VerifyRequest is what a provider is asked. Ref is OUR case id (the idempotency reference).
+// Session is the provider's session from an earlier call for this case, empty on the first.
+type VerifyRequest struct {
+	Ref     string
+	Target  domain.Tier
+	Sub     domain.Submission
+	Session string
 }
 
 // KYCProvider verifies a submission. ref is OUR case id: the provider must treat a repeat of the
 // same ref as the same request. An error means "unknown outcome": the case stays submitted and
 // is retried; it is never rejected on a transport failure.
 type KYCProvider interface {
-	Verify(ctx context.Context, ref string, target domain.Tier, sub domain.Submission) (Result, error)
+	Verify(ctx context.Context, req VerifyRequest) (Result, error)
 }
 
 // Screener checks sanctions/PEP lists. clear=false sends the case to a person.
@@ -98,6 +112,8 @@ type Store interface {
 	GetCase(ctx context.Context, cid id.ID) (domain.Case, string, error)         // case + sealed PII
 	// SaveCase is optimistic and, when raiseTo > 0, raises the party's tier in the same transaction.
 	SaveCase(ctx context.Context, before, after domain.Case, e Event, raiseTo domain.Tier) error
+	// SaveProgress records a hosted provider's session and link on a still-submitted case.
+	SaveProgress(ctx context.Context, c domain.Case) error
 	Standing(ctx context.Context, party id.ID) (Standing, error)
 	// SetBlocked is idempotent per request id; applied=false when that request already took effect.
 	// For an unblock, expectMarker is the block the approval was raised against: if a newer block
@@ -198,15 +214,17 @@ func (s *Service) Process(ctx context.Context, cid id.ID) (domain.Case, error) {
 	if err := json.Unmarshal(raw, &sub); err != nil {
 		return domain.Case{}, err
 	}
-	outcome, reason := domain.Review, ""
-	clear, err := s.screen.Screen(ctx, c.ProviderRef, sub)
-	if err != nil {
-		return domain.Case{}, err
-	}
-	if clear {
-		res, err := s.kyc.Verify(ctx, c.ProviderRef, c.Target, sub)
+	outcome, reason := domain.Verified, ""
+	if !c.IdentityVerified {
+		res, err := s.kyc.Verify(ctx, VerifyRequest{Ref: c.ProviderRef, Target: c.Target, Sub: sub, Session: c.ProviderSession})
 		if err != nil {
 			return domain.Case{}, err
+		}
+		if res.Outcome == domain.Pending && res.Session != "" && c.ProviderSession != "" && res.Session != c.ProviderSession {
+			res = Result{Outcome: domain.Review, Reason: "provider_session_changed"} // a stored session never changes
+		}
+		if res.Outcome == domain.Pending {
+			return s.keepWaiting(ctx, c, res)
 		}
 		outcome, reason = res.Outcome, res.Reason
 		if reason != "" && !reasonRe.MatchString(reason) {
@@ -217,8 +235,29 @@ func (s *Service) Process(ctx context.Context, cid id.ID) (domain.Case, error) {
 		default:
 			outcome, reason = domain.Review, "unrecognised_provider_status" // fail closed to a person
 		}
-	} else {
-		reason = "screening_hit"
+	}
+	if outcome == domain.Verified {
+		// Screening runs after identity is confirmed. Unwired or failing screening leaves the
+		// case waiting (it is retried), never approved.
+		clear, serr := s.screen.Screen(ctx, c.ProviderRef, sub)
+		switch {
+		case errors.Is(serr, ErrScreeningManual):
+			outcome, reason = domain.Review, "screening_manual"
+		case serr != nil:
+			if !c.IdentityVerified {
+				// Remember the identity answer so retries only repeat screening, not the paid
+				// provider lookup. Best effort: if this save loses, the next sweep asks again.
+				c.IdentityVerified = true
+				_ = s.store.SaveProgress(ctx, c)
+			}
+			return domain.Case{}, serr
+		case !clear:
+			outcome, reason = domain.Review, "screening_hit"
+		case c.Target >= domain.Tier2:
+			// The providers confirm who the person is, not the Tier 2 document number or address
+			// the customer typed, so a person checks those before the higher tier.
+			outcome, reason = domain.Review, "tier_two_manual_check"
+		}
 	}
 	now := s.clk.Now()
 	next, err := c.Apply(outcome, reason, now)
@@ -243,14 +282,48 @@ func (s *Service) Process(ctx context.Context, cid id.ID) (domain.Case, error) {
 	return next, nil
 }
 
+// keepWaiting stores a hosted provider's session and link (so a retry resumes the same session
+// instead of opening another) and leaves the case submitted for the next sweep. An empty field in
+// the answer means "unchanged": a provider polling an existing session need not repeat the link.
+func (s *Service) keepWaiting(ctx context.Context, c domain.Case, res Result) (domain.Case, error) {
+	session, link := c.ProviderSession, c.ActionURL
+	if res.Session != "" {
+		session = res.Session
+	}
+	if res.ActionURL != "" {
+		link = res.ActionURL
+	}
+	if session == c.ProviderSession && link == c.ActionURL {
+		return c, nil
+	}
+	cid := c.ID
+	c.ProviderSession, c.ActionURL = session, link
+	if err := s.store.SaveProgress(ctx, c); err != nil {
+		if errors.Is(err, domain.ErrConcurrent) {
+			// Another call stored its session first: hand back THAT one, never our unsaved
+			// session (the customer must be sent to the link we will actually poll).
+			got, _, gerr := s.store.GetCase(ctx, cid)
+			return got, gerr
+		}
+		return domain.Case{}, err
+	}
+	c.Version++
+	return c, nil
+}
+
 // Sweep retries cases still waiting on a provider.
 func (s *Service) Sweep(ctx context.Context) error {
-	cs, err := s.store.Submitted(ctx, 100)
+	// A modest batch: each case is stamped as it is claimed, and a slow provider must not make
+	// the job time out with many cases claimed but untouched.
+	cs, err := s.store.Submitted(ctx, 50)
 	if err != nil {
 		return err
 	}
 	var first error
 	for _, c := range cs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if _, err := s.Process(ctx, c.ID); err != nil && first == nil {
 			first = err
 		}

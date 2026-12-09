@@ -52,6 +52,9 @@ type Config struct {
 	// the others only open old data (rotation). Required to run the identity-side contexts.
 	EncryptionKeys map[string][]byte
 	CurrentKey     string
+
+	// Vendors are the email, SMS and KYC services; unset ones stay fail-closed placeholders.
+	Vendors Vendors
 }
 
 const minSecret = 16
@@ -68,6 +71,11 @@ const minSecret = 16
 //	KWEGO_ENCRYPTION_KEYS         ID:BASE64 list of 32-byte keys, e.g. k1:...,k2:...  (never logged)
 //	KWEGO_ENCRYPTION_KEY_CURRENT  the ID in that list that seals new data
 //	KWEGO_PAYOUT_CURRENCIES       CODE:EXPONENT list, e.g. GBP:2,NGN:2 (required with a provider)
+//	KWEGO_SMTP_HOST, _FROM_ADDRESS (required together), _PORT, _USERNAME, _PASSWORD, _ENCRYPTION (starttls|ssl|none), _FROM_NAME
+//	KWEGO_TWILIO_ACCOUNT_SID, _AUTH_TOKEN, _FROM          SMS for phone codes (all three or none)
+//	KWEGO_DOJAH_APP_ID, _SECRET_KEY, _MODE (production|sandbox)   Nigerian NIN check
+//	KWEGO_DIDIT_API_KEY, _WORKFLOW_ID, _ENVIRONMENT (production|sandbox), optional _CALLBACK_URL   other countries
+//	KWEGO_SCREENING               empty (fail closed) or provider_embedded (needs Didit; Nigeria stays manual)
 //	KWEGO_PROVIDERS               comma list of enabled providers, from the catalog
 //	KWEGO_PROVIDER_<NAME>_BASE_URL, _KEY_ID, _SECRET, _WEBHOOK_SECRETS (comma list), _ALLOW_INSECURE
 func LoadConfig(env func(string) string) (Config, error) {
@@ -112,6 +120,9 @@ func LoadConfig(env func(string) string) (Config, error) {
 		if _, ok := c.EncryptionKeys[c.CurrentKey]; !ok {
 			return Config{}, errors.New("KWEGO_ENCRYPTION_KEY_CURRENT must name a key in KWEGO_ENCRYPTION_KEYS")
 		}
+	}
+	if c.Vendors, err = loadVendors(env); err != nil {
+		return Config{}, err
 	}
 	for _, spec := range split(env("KWEGO_PAYOUT_CURRENCIES")) {
 		code, exp, ok := strings.Cut(spec, ":")

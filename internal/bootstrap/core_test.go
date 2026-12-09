@@ -41,7 +41,7 @@ func (m *mailbox) Send(_ context.Context, msg notify.Message) error {
 
 type okKYC struct{}
 
-func (okKYC) Verify(context.Context, string, compliancedomain.Tier, compliancedomain.Submission) (complianceapp.Result, error) {
+func (okKYC) Verify(context.Context, complianceapp.VerifyRequest) (complianceapp.Result, error) {
 	return complianceapp.Result{Outcome: compliancedomain.Verified}, nil
 }
 
@@ -122,7 +122,7 @@ func TestCoreGatesPayoutUntilEveryPieceIsInPlace(t *testing.T) {
 	if err := pay(1000); !errors.Is(err, payoutapp.ErrNotEligible) {
 		t.Fatalf("a customer with no KYC must be refused: %v", err)
 	}
-	if _, err := core.Compliance.Submit(ctx, party, compliancedomain.Tier1, compliancedomain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "NG"}); err != nil {
+	if _, err := core.Compliance.Submit(ctx, party, compliancedomain.Tier1, compliancedomain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "NG", NationalID: "12345678901"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := pay(1000); err == nil || errors.Is(err, payoutapp.ErrNotEligible) {

@@ -50,3 +50,68 @@ func TestDatabaseProtectsCasesStandingAndAudit(t *testing.T) {
 		}
 	}
 }
+
+func TestHostedSessionIsWriteOnceHttpsOnlyAndFrozenOnceDecided(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	st := postgres.NewStore(pool)
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	party := id.V7{}.New()
+	c, _ := domain.NewCase(id.V7{}.New(), party, domain.Tier1, now)
+	if err := st.InsertCase(ctx, c, "k1.n.c", app.Event{Party: party, Case: &c.ID, Action: "submitted", At: now}); err != nil {
+		t.Fatal(err)
+	}
+	c.ProviderSession, c.ActionURL = "sess-1", "https://verify.didit.me/s/abc"
+	if err := st.SaveProgress(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveProgress(ctx, c); err != domain.ErrConcurrent {
+		t.Fatalf("a stale progress save must lose: %v", err)
+	}
+	got, _, err := st.GetCase(ctx, c.ID)
+	if err != nil || got.ProviderSession != "sess-1" || got.ActionURL != c.ActionURL || got.Version != c.Version+1 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	for name, sql := range map[string]string{
+		"swap session":    `UPDATE compliance.cases SET provider_session='sess-2'`,
+		"clear session":   `UPDATE compliance.cases SET provider_session=NULL`,
+		"plain http link": `UPDATE compliance.cases SET action_url='http://verify.didit.me/x'`,
+		"javascript link": `UPDATE compliance.cases SET action_url='javascript:alert(1)'`,
+		"oversized link":  `UPDATE compliance.cases SET action_url='https://' || repeat('a',2100)`,
+		"empty session":   `UPDATE compliance.cases SET provider_session=''`,
+	} {
+		if _, err := pool.Exec(ctx, sql); err == nil {
+			t.Errorf("%s: database allowed it", name)
+		}
+	}
+	a, _ := got.Apply(domain.Verified, "", now)
+	if err := st.SaveCase(ctx, got, a, app.Event{Party: party, Case: &c.ID, Action: "approved", At: now}, domain.Tier1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveProgress(ctx, a); err != domain.ErrConcurrent {
+		t.Fatalf("a decided case takes no more progress: %v", err)
+	}
+}
+
+func TestVerifiedIdentityIsStoredAndNeverUnset(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	st := postgres.NewStore(pool)
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	party := id.V7{}.New()
+	c, _ := domain.NewCase(id.V7{}.New(), party, domain.Tier1, now)
+	if err := st.InsertCase(ctx, c, "k1.n.c", app.Event{Party: party, Case: &c.ID, Action: "submitted", At: now}); err != nil {
+		t.Fatal(err)
+	}
+	c.IdentityVerified = true
+	if err := st.SaveProgress(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := st.GetCase(ctx, c.ID)
+	if !got.IdentityVerified {
+		t.Fatal("not stored")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE compliance.cases SET identity_verified=false`); err == nil {
+		t.Fatal("database allowed un-verifying an identity")
+	}
+}

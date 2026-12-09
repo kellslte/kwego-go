@@ -43,6 +43,25 @@ Create the first staff member with `KWEGO_STAFF_PASSWORD=... go run ./cmd/staffa
 
 Opening payouts: a `controls_admin` requests `payout.enabled=true` and a per-tier limit such as `payout.limit.t1.ngn`; a different `controls_approver` approves. Until both exist, eligibility refuses (`capability_off`, `limit_not_set`). Closing the switch needs no approval.
 
-Worker jobs: `identity_message_relay` (queued codes; failures retry with backoff; no real sender is wired yet, so messages wait in `platform.outbox`), `approval_sweep` (expires stale requests, retries approved ones whose owner failed), `kyc_sweep` (retries cases waiting on a provider). An approval stuck in `approved` or a KYC case stuck in `submitted` means a provider or owner is failing: check the `apply_failed` event or provider connectivity.
+Worker jobs: `identity_message_relay` (queued codes; failures retry with backoff; without a configured sender, messages wait in `platform.outbox` and are dropped after the retry cap; see "Email, SMS and KYC vendors"), `approval_sweep` (expires stale requests, retries approved ones whose owner failed), `kyc_sweep` (retries cases waiting on a provider). An approval stuck in `approved` or a KYC case stuck in `submitted` means a provider or owner is failing: check the `apply_failed` event or provider connectivity.
 
 A staff member locked out by repeated bad sign-ins: `go run ./cmd/staffadmin -unlock EMAIL -operator NAME`. Enrolment needs `-operator NAME` too; both are written to `staff.events`.
+
+## Email, SMS and KYC vendors
+
+Each group is all-or-nothing: a half-set group fails startup (naming the variable, never a value). Unset groups stay fail-closed placeholders and the API/worker log a warning.
+
+| Group | Variables | Notes |
+| --- | --- | --- |
+| Email (SMTP) | `KWEGO_SMTP_HOST`, `KWEGO_SMTP_FROM_ADDRESS` (required); `_PORT`, `_USERNAME`, `_PASSWORD`, `_ENCRYPTION` (`starttls` default, `ssl`, `none`), `_FROM_NAME` | Plain `none` only to a loopback host; credentials are never sent without TLS. |
+| SMS (Twilio) | `KWEGO_TWILIO_ACCOUNT_SID`, `_AUTH_TOKEN`, `_FROM` | Phone codes go by SMS; every other code and the "account exists" notice go by email. |
+| Nigeria KYC (Dojah) | `KWEGO_DOJAH_APP_ID`, `_SECRET_KEY`, `_MODE` (`production` or `sandbox`, no default) | NIN lookup. A customer from `NG` must submit an 11-digit NIN; verified only if date of birth matches and first and last names each equal a registry name exactly. |
+| Other countries KYC (Didit) | `KWEGO_DIDIT_API_KEY`, `_WORKFLOW_ID`, `_ENVIRONMENT` (`production` or `sandbox`, no default); optional `_CALLBACK_URL` (https) | Hosted session: the case stays `submitted` with the link until the sweep reads an approved, correctly bound decision. |
+| Screening | `KWEGO_SCREENING=provider_embedded` (optional) | Relies on the Didit workflow's AML step (any hit goes to a person). Needs Didit. **Every Nigerian case is held for manual review**: Dojah does no sanctions/PEP screening. |
+
+Runbook:
+
+- A case stuck `submitted` with an `action_url` is waiting for the customer to finish the Didit session; one stuck without a link means the provider is failing or unconfigured. Didit decisions in the wrong environment, for another workflow, session or case reference are sent to manual review (`binding_mismatch`), never approved.
+- A Didit session is opened once per case and stored (write-once in the database); a crash between Didit creating a session and the case saving it can leave one unused session at Didit. It is harmless.
+- Tier 2 cases always stop in manual review (`tier_two_manual_check`) even when the provider verifies identity; screening runs after identity and an unwired screener leaves verified cases waiting.
+- Without a screening setting, screening stays unwired and every case waits: set `provider_embedded` only after confirming the Didit workflow includes AML screening.

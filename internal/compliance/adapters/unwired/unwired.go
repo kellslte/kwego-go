@@ -15,7 +15,7 @@ var ErrNotWired = errors.New("compliance: no KYC or screening provider is wired 
 
 type KYC struct{}
 
-func (KYC) Verify(context.Context, string, domain.Tier, domain.Submission) (app.Result, error) {
+func (KYC) Verify(context.Context, app.VerifyRequest) (app.Result, error) {
 	return app.Result{}, ErrNotWired
 }
 

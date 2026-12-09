@@ -134,3 +134,59 @@ func TestEncryptionKeysAreValidatedAndNeverEchoed(t *testing.T) {
 		}
 	}
 }
+
+func TestVendorConfigGroupsAreAllOrNothingAndNeverEchoSecrets(t *testing.T) {
+	full := map[string]string{
+		"KWEGO_SMTP_HOST": "smtp.example.com", "KWEGO_SMTP_FROM_ADDRESS": "no-reply@example.com",
+		"KWEGO_SMTP_USERNAME": "u", "KWEGO_SMTP_PASSWORD": "smtp-secret-value",
+		"KWEGO_TWILIO_ACCOUNT_SID": "ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "KWEGO_TWILIO_AUTH_TOKEN": "twilio-secret-value", "KWEGO_TWILIO_FROM": "+14155550100",
+		"KWEGO_DOJAH_APP_ID": "app", "KWEGO_DOJAH_SECRET_KEY": "dojah-secret-value", "KWEGO_DOJAH_MODE": "sandbox",
+		"KWEGO_DIDIT_API_KEY": "didit-secret-value", "KWEGO_DIDIT_WORKFLOW_ID": "wf", "KWEGO_DIDIT_ENVIRONMENT": "sandbox",
+		"KWEGO_SCREENING": "provider_embedded",
+	}
+	c, err := bootstrap.LoadConfig(env(with(full)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := c.Vendors
+	if v.SMTP == nil || v.SMTP.Port != "587" || v.Twilio == nil || v.Dojah == nil || !v.Dojah.Sandbox || v.Didit == nil || v.Didit.Production || v.Screening != "provider_embedded" {
+		t.Fatalf("%+v", v)
+	}
+	// None configured is fine: placeholders stay.
+	if c, err = bootstrap.LoadConfig(env(good)); err != nil || c.Vendors.SMTP != nil || c.Vendors.Didit != nil {
+		t.Fatalf("%+v %v", c.Vendors, err)
+	}
+	for name, over := range map[string]map[string]string{
+		"smtp half":             {"KWEGO_SMTP_FROM_ADDRESS": "-"},
+		"twilio half":           {"KWEGO_TWILIO_FROM": "-"},
+		"dojah no mode":         {"KWEGO_DOJAH_MODE": "-"},
+		"dojah bad mode":        {"KWEGO_DOJAH_MODE": "live"},
+		"didit no env":          {"KWEGO_DIDIT_ENVIRONMENT": "-"},
+		"didit bad env":         {"KWEGO_DIDIT_ENVIRONMENT": "prod"},
+		"bad screening":         {"KWEGO_SCREENING": "yes"},
+		"screening no didit":    {"KWEGO_DIDIT_API_KEY": "-", "KWEGO_DIDIT_WORKFLOW_ID": "-", "KWEGO_DIDIT_ENVIRONMENT": "-"},
+		"smtp user no password": {"KWEGO_SMTP_PASSWORD": "-"},
+		"smtp bad port":         {"KWEGO_SMTP_PORT": "99999"},
+		"smtp creds clear":      {"KWEGO_SMTP_ENCRYPTION": "none"},
+		"smtp bad from":         {"KWEGO_SMTP_FROM_ADDRESS": "not an address"},
+	} {
+		m := with(full)
+		for k, val := range over {
+			if val == "-" {
+				delete(m, k)
+			} else {
+				m[k] = val
+			}
+		}
+		_, err := bootstrap.LoadConfig(env(m))
+		if err == nil {
+			t.Errorf("%s accepted", name)
+			continue
+		}
+		for _, secret := range []string{"smtp-secret-value", "twilio-secret-value", "dojah-secret-value", "didit-secret-value"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s: error leaks a secret: %v", name, err)
+			}
+		}
+	}
+}

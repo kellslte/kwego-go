@@ -25,13 +25,20 @@ type kyc struct {
 	err    error
 	calls  atomic.Int64
 	refs   []string
+	sess   []string         // the session each call was handed
+	during func(ref string) // runs inside Verify, to stage a race
 }
 
-func (k *kyc) Verify(_ context.Context, ref string, _ domain.Tier, _ domain.Submission) (app.Result, error) {
+func (k *kyc) Verify(_ context.Context, req app.VerifyRequest) (app.Result, error) {
+	ref := req.Ref
 	k.calls.Add(1)
+	if k.during != nil {
+		k.during(ref)
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.refs = append(k.refs, ref)
+	k.sess = append(k.sess, req.Session)
 	return k.result, k.err
 }
 
@@ -92,6 +99,15 @@ func setup(t *testing.T) (env, *postgres.Store) {
 }
 
 var sub1 = domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB"}
+
+// sweep runs the sweep after making every case due (the sweep skips cases polled in the last 30s).
+func (e env) sweep(t *testing.T) error {
+	t.Helper()
+	if err := e.exec(`UPDATE compliance.cases SET last_polled_at = now() - interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	return e.svc.Sweep(context.Background())
+}
 
 func (e env) tier(t *testing.T) domain.Tier {
 	t.Helper()
@@ -160,7 +176,7 @@ func TestProviderOutageLeavesCaseWaitingAndSweepRetriesWithSameReference(t *test
 		t.Fatalf("one open case per party: %v", err)
 	}
 	e.kyc.err = nil
-	if err := e.svc.Sweep(ctx); err != nil {
+	if err := e.sweep(t); err != nil {
 		t.Fatal(err)
 	}
 	if e.tier(t) != domain.Tier1 {
@@ -188,8 +204,20 @@ func TestFailedUnclearAndScreenedCasesNeverAutoApprove(t *testing.T) {
 
 	e2, _ := setup(t)
 	e2.scr.clear = false
-	if c, _ := e2.svc.Submit(ctx, e2.party, domain.Tier1, sub1); c.Status != domain.ManualReview || e2.kyc.calls.Load() != 0 || c.Reason != "screening_hit" {
+	if c, _ := e2.svc.Submit(ctx, e2.party, domain.Tier1, sub1); c.Status != domain.ManualReview || c.Reason != "screening_hit" || e2.tier(t) != domain.Tier0 {
 		t.Fatalf("screening hit: %+v calls=%d", c, e2.kyc.calls.Load())
+	}
+	e4, _ := setup(t)
+	e4.scr.err = app.ErrScreeningManual
+	if c, _ := e4.svc.Submit(ctx, e4.party, domain.Tier1, sub1); c.Status != domain.ManualReview || c.Reason != "screening_manual" || e4.tier(t) != domain.Tier0 {
+		t.Fatalf("a party that cannot be screened automatically goes to a person: %+v", c)
+	}
+	// A provider that has not verified anyone is never asked to screen on top of nothing.
+	e5, _ := setup(t)
+	e5.kyc.result = app.Result{Outcome: domain.Failed, Reason: "doc_mismatch"}
+	e5.scr.err = errors.New("list service down")
+	if c, _ := e5.svc.Submit(ctx, e5.party, domain.Tier1, sub1); c.Status != domain.Rejected {
+		t.Fatalf("a failed identity is final even while screening is down: %+v", c)
 	}
 	e3, _ := setup(t)
 	e3.scr.err = errors.New("list service down")
@@ -241,10 +269,13 @@ func TestManualDecisionAppliesOnceAndRespectsFinalState(t *testing.T) {
 func TestTierNeverLowersWhenAnOlderCaseFinishesLate(t *testing.T) {
 	ctx := context.Background()
 	e, st := setup(t)
-	d2 := domain.Submission{FullName: "A", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: "1 High St"}
-	c2, _ := e.svc.Submit(ctx, e.party, domain.Tier2, d2)
-	if c2.Status != domain.Approved || e.tier(t) != domain.Tier2 {
-		t.Fatal("setup")
+	c2, _ := domain.NewCase(id.V7{}.New(), e.party, domain.Tier2, time.Now())
+	if err := st.InsertCase(ctx, c2, "k1.n.c", app.Event{Party: e.party, Case: &c2.ID, Action: "submitted", At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	a2, _ := c2.Apply(domain.Verified, "", time.Now())
+	if err := st.SaveCase(ctx, c2, a2, app.Event{Party: e.party, Case: &c2.ID, Action: "approved", At: time.Now()}, domain.Tier2); err != nil || e.tier(t) != domain.Tier2 {
+		t.Fatalf("setup: %v", err)
 	}
 	// A stray tier-1 raise (as a late manual approval would do) must not lower tier 2.
 	c1, _ := domain.NewCase(id.V7{}.New(), e.party, domain.Tier1, time.Now())
@@ -385,5 +416,133 @@ func TestReblockingDoesNotVoidAPendingUnblock(t *testing.T) {
 	_ = e.svc.BlockAccess(ctx, e.staff, e.party, "second")
 	if m2, _ := st.BlockMarker(ctx, e.party); m2 != m1 {
 		t.Fatalf("marker moved %d -> %d", m1, m2)
+	}
+}
+
+func TestHostedSessionIsRememberedResumedAndNeverReopened(t *testing.T) {
+	e, st := setup(t)
+	ctx := context.Background()
+	link := "https://verify.didit.me/s/abc"
+	e.kyc.result = app.Result{Outcome: domain.Pending, Session: "sess-1", ActionURL: link}
+	c, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	if err != nil || c.Status != domain.Submitted || c.ProviderSession != "sess-1" || c.ActionURL != link || e.tier(t) != domain.Tier0 {
+		t.Fatalf("pending must wait with the link kept: %+v %v", c, err)
+	}
+	// Still undecided: the provider repeats nothing, and the stored link must survive.
+	e.kyc.result = app.Result{Outcome: domain.Pending}
+	if err := e.sweep(t); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := st.GetCase(ctx, c.ID)
+	if got.ProviderSession != "sess-1" || got.ActionURL != link || got.Status != domain.Submitted {
+		t.Fatalf("progress lost: %+v", got)
+	}
+	e.kyc.result = app.Result{Outcome: domain.Verified}
+	if err := e.sweep(t); err != nil {
+		t.Fatal(err)
+	}
+	if e.tier(t) != domain.Tier1 {
+		t.Fatal("the decided case did not raise the tier")
+	}
+	if e.kyc.sess[0] != "" || e.kyc.sess[1] != "sess-1" || e.kyc.sess[2] != "sess-1" {
+		t.Fatalf("a retry must resume the stored session, never open another: %v", e.kyc.sess)
+	}
+}
+
+func TestNigerianSubmissionNeedsAnElevenDigitNIN(t *testing.T) {
+	e, _ := setup(t)
+	for name, nin := range map[string]string{"missing": "", "short": "1234", "letters": "1234567890a", "long": "123456789012"} {
+		s := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "NG", NationalID: nin}
+		if _, err := e.svc.Submit(context.Background(), e.party, domain.Tier1, s); !errors.Is(err, domain.ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if e.kyc.calls.Load() != 0 {
+		t.Fatal("a provider was called for an invalid NIN")
+	}
+	ok := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "NG", NationalID: "12345678901"}
+	if c, err := e.svc.Submit(context.Background(), e.party, domain.Tier1, ok); err != nil || c.Status != domain.Approved {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestTierTwoIsNeverApprovedByTheProviderAlone(t *testing.T) {
+	e, _ := setup(t)
+	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: "1 High St"}
+	c, err := e.svc.Submit(context.Background(), e.party, domain.Tier2, d2)
+	if err != nil || c.Status != domain.ManualReview || c.Reason != "tier_two_manual_check" || e.tier(t) != domain.Tier0 {
+		t.Fatalf("the typed document number and address are unverified: %+v %v", c, err)
+	}
+}
+
+func TestSweepTakesTheLeastRecentlyPolledCasesFirst(t *testing.T) {
+	e, st := setup(t)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		party := id.V7{}.New()
+		c, _ := domain.NewCase(id.V7{}.New(), party, domain.Tier1, time.Now().Add(time.Duration(i)*time.Second))
+		if err := st.InsertCase(ctx, c, "k1.n.c", app.Event{Party: party, Case: &c.ID, Action: "submitted", At: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := st.Submitted(ctx, 5); len(got) != 0 {
+		t.Fatalf("cases polled moments ago must not be taken again: %d", len(got))
+	}
+	if err := e.exec(`UPDATE compliance.cases SET last_polled_at = now() - interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	first, err := st.Submitted(ctx, 2)
+	if err != nil || len(first) != 2 {
+		t.Fatalf("%v %d", err, len(first))
+	}
+	second, err := st.Submitted(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[id.ID]bool{}
+	for _, c := range append(first, second...) {
+		seen[c.ID] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("an unfinished case must not crowd out the others: %v", seen)
+	}
+}
+
+func TestScreeningOutageDoesNotRepeatThePaidIdentityLookup(t *testing.T) {
+	e, _ := setup(t)
+	ctx := context.Background()
+	e.scr.err = errors.New("list service down")
+	c, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	if c.Status != domain.Submitted || e.kyc.calls.Load() != 1 {
+		t.Fatalf("%+v calls=%d", c, e.kyc.calls.Load())
+	}
+	for i := 0; i < 3; i++ {
+		_ = e.sweep(t)
+	}
+	if e.kyc.calls.Load() != 1 || e.tier(t) != domain.Tier0 {
+		t.Fatalf("the verified identity must be remembered: calls=%d", e.kyc.calls.Load())
+	}
+	e.scr.err = nil
+	if err := e.sweep(t); err != nil {
+		t.Fatal(err)
+	}
+	if e.tier(t) != domain.Tier1 || e.kyc.calls.Load() != 1 {
+		t.Fatalf("approval after screening recovers: tier=%v calls=%d", e.tier(t), e.kyc.calls.Load())
+	}
+}
+
+func TestLosingTheSessionRaceReturnsTheStoredSessionNotOurOwn(t *testing.T) {
+	e, st := setup(t)
+	ctx := context.Background()
+	e.kyc.result = app.Result{Outcome: domain.Pending, Session: "sess-loser", ActionURL: "https://verify.didit.me/loser"}
+	e.kyc.during = func(ref string) { // another call stores its session while ours is at the provider
+		cid, _ := id.Parse(ref)
+		w, _, _ := st.GetCase(ctx, cid)
+		w.ProviderSession, w.ActionURL = "sess-winner", "https://verify.didit.me/winner"
+		_ = st.SaveProgress(ctx, w)
+	}
+	c, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	if err != nil || c.ProviderSession != "sess-winner" || c.ActionURL != "https://verify.didit.me/winner" {
+		t.Fatalf("the customer must get the link that will be polled: %+v %v", c, err)
 	}
 }

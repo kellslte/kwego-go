@@ -1,0 +1,175 @@
+package bootstrap
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+
+	"github.com/kwegofx/kwegofx/internal/compliance/adapters/didit"
+	"github.com/kwegofx/kwegofx/internal/compliance/adapters/dojah"
+	"github.com/kwegofx/kwegofx/internal/compliance/adapters/kycrouter"
+	"github.com/kwegofx/kwegofx/internal/compliance/adapters/screening"
+	"github.com/kwegofx/kwegofx/internal/compliance/adapters/unwired"
+	"github.com/kwegofx/kwegofx/internal/identity/adapters/mail"
+	"github.com/kwegofx/kwegofx/internal/identity/adapters/notify"
+	"github.com/kwegofx/kwegofx/internal/identity/adapters/sms"
+	"github.com/kwegofx/kwegofx/internal/platform/clock"
+)
+
+// Vendors are the outside-world services for messages and KYC. A nil entry means "not
+// configured": that channel stays a fail-closed placeholder.
+type Vendors struct {
+	SMTP      *mail.Config
+	Twilio    *sms.Config
+	Dojah     *dojah.Config
+	Didit     *didit.Config
+	Screening string // "" (fail closed) or "provider_embedded"
+}
+
+// group reads a set of variables that must be given all together or not at all. It returns
+// nil when none are set; a half-configured vendor is an error, so a typo never silently disables
+// a channel. Names only appear in errors, never values.
+func group(env func(string) string, required []string, optional ...string) (map[string]string, error) {
+	vals := map[string]string{}
+	set := 0
+	for _, k := range append(append([]string{}, required...), optional...) {
+		if v := env(k); v != "" {
+			vals[k] = v
+			set++
+		}
+	}
+	if set == 0 {
+		return nil, nil
+	}
+	for _, k := range required {
+		if vals[k] == "" {
+			return nil, fmt.Errorf("%s is required when any of its sibling variables is set", k)
+		}
+	}
+	return vals, nil
+}
+
+func loadVendors(env func(string) string) (Vendors, error) {
+	var v Vendors
+
+	if g, err := group(env, []string{"KWEGO_SMTP_HOST", "KWEGO_SMTP_FROM_ADDRESS"},
+		"KWEGO_SMTP_PORT", "KWEGO_SMTP_USERNAME", "KWEGO_SMTP_PASSWORD", "KWEGO_SMTP_ENCRYPTION", "KWEGO_SMTP_FROM_NAME"); err != nil {
+		return v, err
+	} else if g != nil {
+		if (g["KWEGO_SMTP_USERNAME"] == "") != (g["KWEGO_SMTP_PASSWORD"] == "") {
+			return v, errors.New("KWEGO_SMTP_USERNAME and KWEGO_SMTP_PASSWORD must be set together")
+		}
+		enc := mail.Encryption(or(g["KWEGO_SMTP_ENCRYPTION"], "starttls"))
+		port := g["KWEGO_SMTP_PORT"]
+		if port == "" {
+			port = map[mail.Encryption]string{mail.StartTLS: "587", mail.Implicit: "465", mail.None: "25"}[enc]
+		}
+		if n, perr := strconv.Atoi(port); perr != nil || n < 1 || n > 65535 {
+			return v, errors.New("KWEGO_SMTP_PORT must be a port number")
+		}
+		cfg := mail.Config{Host: g["KWEGO_SMTP_HOST"], Port: port, Username: g["KWEGO_SMTP_USERNAME"], Password: g["KWEGO_SMTP_PASSWORD"],
+			Encryption: enc, FromEmail: g["KWEGO_SMTP_FROM_ADDRESS"], FromName: g["KWEGO_SMTP_FROM_NAME"], Clock: clock.System{}}
+		if _, err := mail.NewSMTP(cfg); err != nil {
+			return v, fmt.Errorf("KWEGO_SMTP_*: %w", err)
+		}
+		v.SMTP = &cfg
+	}
+
+	if g, err := group(env, []string{"KWEGO_TWILIO_ACCOUNT_SID", "KWEGO_TWILIO_AUTH_TOKEN", "KWEGO_TWILIO_FROM"}); err != nil {
+		return v, err
+	} else if g != nil {
+		cfg := sms.Config{AccountSID: g["KWEGO_TWILIO_ACCOUNT_SID"], AuthToken: g["KWEGO_TWILIO_AUTH_TOKEN"], From: g["KWEGO_TWILIO_FROM"]}
+		if _, err := sms.NewTwilio(cfg); err != nil {
+			return v, fmt.Errorf("KWEGO_TWILIO_*: %w", err)
+		}
+		v.Twilio = &cfg
+	}
+
+	if g, err := group(env, []string{"KWEGO_DOJAH_APP_ID", "KWEGO_DOJAH_SECRET_KEY", "KWEGO_DOJAH_MODE"}); err != nil {
+		return v, err
+	} else if g != nil {
+		mode := g["KWEGO_DOJAH_MODE"]
+		if mode != "production" && mode != "sandbox" {
+			return v, errors.New("KWEGO_DOJAH_MODE must be production or sandbox")
+		}
+		cfg := dojah.Config{AppID: g["KWEGO_DOJAH_APP_ID"], SecretKey: g["KWEGO_DOJAH_SECRET_KEY"], Sandbox: mode == "sandbox"}
+		if _, err := dojah.New(cfg); err != nil {
+			return v, fmt.Errorf("KWEGO_DOJAH_*: %w", err)
+		}
+		v.Dojah = &cfg
+	}
+
+	if g, err := group(env, []string{"KWEGO_DIDIT_API_KEY", "KWEGO_DIDIT_WORKFLOW_ID", "KWEGO_DIDIT_ENVIRONMENT"}, "KWEGO_DIDIT_CALLBACK_URL"); err != nil {
+		return v, err
+	} else if g != nil {
+		e := g["KWEGO_DIDIT_ENVIRONMENT"]
+		if e != "production" && e != "sandbox" {
+			return v, errors.New("KWEGO_DIDIT_ENVIRONMENT must be production or sandbox")
+		}
+		cfg := didit.Config{APIKey: g["KWEGO_DIDIT_API_KEY"], WorkflowID: g["KWEGO_DIDIT_WORKFLOW_ID"],
+			CallbackURL: g["KWEGO_DIDIT_CALLBACK_URL"], Production: e == "production"}
+		if _, err := didit.New(cfg); err != nil {
+			return v, fmt.Errorf("KWEGO_DIDIT_*: %w", err)
+		}
+		v.Didit = &cfg
+	}
+
+	switch s := env("KWEGO_SCREENING"); s {
+	case "":
+	case "provider_embedded":
+		if v.Didit == nil {
+			return v, errors.New("KWEGO_SCREENING=provider_embedded relies on the Didit workflow's AML step: configure KWEGO_DIDIT_* too")
+		}
+		v.Screening = s
+		v.Didit.RequireAML = true // an approval from a workflow with no AML step goes to a person
+	default:
+		return v, errors.New("KWEGO_SCREENING must be empty or provider_embedded")
+	}
+	return v, nil
+}
+
+// providers builds the adapters for what is configured; everything else stays nil so BuildCore
+// leaves its fail-closed placeholder.
+func (v Vendors) providers() (CoreProviders, error) {
+	var pv CoreProviders
+	if v.SMTP != nil || v.Twilio != nil {
+		r := notify.Router{Brand: "KwegoFx"}
+		if v.SMTP != nil {
+			m, err := mail.NewSMTP(*v.SMTP)
+			if err != nil {
+				return pv, err
+			}
+			r.Email = m
+		}
+		if v.Twilio != nil {
+			t, err := sms.NewTwilio(*v.Twilio)
+			if err != nil {
+				return pv, err
+			}
+			r.SMS = t
+		}
+		pv.Sender = r
+	}
+	if v.Dojah != nil || v.Didit != nil {
+		kyc := kycrouter.Router{Domestic: unwired.KYC{}, Foreign: unwired.KYC{}}
+		if v.Dojah != nil {
+			d, err := dojah.New(*v.Dojah)
+			if err != nil {
+				return pv, err
+			}
+			kyc.Domestic = d
+		}
+		if v.Didit != nil {
+			d, err := didit.New(*v.Didit)
+			if err != nil {
+				return pv, err
+			}
+			kyc.Foreign = d
+		}
+		pv.KYC = kyc
+	}
+	if v.Screening == "provider_embedded" {
+		pv.Screener = screening.ProviderEmbedded{}
+	}
+	return pv, nil
+}

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/kwegofx/kwegofx/internal/identity/app"
@@ -88,6 +89,7 @@ type Relay struct {
 	Sender Sender
 	Clock  clock.Clock
 	Batch  int
+	Log    *slog.Logger // optional
 }
 
 // Pass delivers one batch and returns how many were sent and how many failed.
@@ -111,11 +113,29 @@ func (r Relay) Pass(ctx context.Context) (sent, failed int, err error) {
 			if derr != nil {
 				return sent, failed, derr
 			}
+			if r.Log != nil {
+				r.Log.Warn("message dropped after the retry cap", "message_id", m.ID, "attempts", m.Attempts)
+			}
 			failed++
 			continue
 		}
 		if derr := r.deliver(ctx, m); derr != nil {
+			if errors.Is(derr, ErrUndeliverable) { // refused for good: drop it now, nothing to retry
+				wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				e := r.Store.Done(wctx, m.ID, r.Clock.Now())
+				cancel()
+				if e != nil {
+					return sent, failed, e
+				}
+				if r.Log != nil { // no address, no code: a spike here means a misclassifying vendor adapter
+					r.Log.Warn("message dropped as undeliverable", "message_id", m.ID)
+				}
+				continue // a bad address is the user's typo, not an outage: it must not page anyone
+			}
 			failed++
+			if r.Log != nil { // adapter errors are fixed sentinels: no address, no code
+				r.Log.Warn("message delivery failed, will retry", "message_id", m.ID, "attempts", m.Attempts+1, "error", derr.Error())
+			}
 			back := time.Minute << min(m.Attempts, 6)
 			if back > time.Hour {
 				back = time.Hour

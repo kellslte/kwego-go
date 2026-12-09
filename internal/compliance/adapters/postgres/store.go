@@ -41,7 +41,7 @@ func (s *Store) InsertCase(ctx context.Context, c domain.Case, sealed string, e 
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `INSERT INTO compliance.cases (id,party_id,target_tier,status,provider_ref,pii_sealed,submitted_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+	if _, err := tx.Exec(ctx, `INSERT INTO compliance.cases (id,party_id,target_tier,status,provider_ref,pii_sealed,submitted_at,last_polled_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now())`,
 		c.ID, c.Party, int(c.Target), string(c.Status), c.ProviderRef, sealed, c.SubmittedAt); err != nil {
 		if isUnique(err) {
 			return domain.ErrCaseOpen
@@ -54,15 +54,15 @@ func (s *Store) InsertCase(ctx context.Context, c domain.Case, sealed string, e 
 	return tx.Commit(ctx)
 }
 
-const caseCols = `id,party_id,target_tier,status,provider_ref,reason_code,submitted_at,decided_at,version,pii_sealed`
+const caseCols = `id,party_id,target_tier,status,provider_ref,reason_code,submitted_at,decided_at,version,pii_sealed,provider_session,action_url,identity_verified`
 
 func scanCase(row pgx.Row) (domain.Case, string, error) {
 	var c domain.Case
 	var tier int
 	var st string
-	var ref, reason *string
+	var ref, reason, session, url *string
 	var sealed string
-	if err := row.Scan(&c.ID, &c.Party, &tier, &st, &ref, &reason, &c.SubmittedAt, &c.DecidedAt, &c.Version, &sealed); err != nil {
+	if err := row.Scan(&c.ID, &c.Party, &tier, &st, &ref, &reason, &c.SubmittedAt, &c.DecidedAt, &c.Version, &sealed, &session, &url, &c.IdentityVerified); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Case{}, "", domain.ErrNotFound
 		}
@@ -74,6 +74,12 @@ func scanCase(row pgx.Row) (domain.Case, string, error) {
 	}
 	if reason != nil {
 		c.Reason = *reason
+	}
+	if session != nil {
+		c.ProviderSession = *session
+	}
+	if url != nil {
+		c.ActionURL = *url
 	}
 	return c, sealed, nil
 }
@@ -181,7 +187,14 @@ func (s *Store) SetBlocked(ctx context.Context, party id.ID, blocked bool, e app
 }
 
 func (s *Store) Submitted(ctx context.Context, limit int) ([]domain.Case, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+caseCols+` FROM compliance.cases WHERE status='submitted' ORDER BY submitted_at LIMIT $1`, limit)
+	// Least-recently-polled first, stamped as it is taken, and never a case polled in the last 30s
+	// (a brand-new case is stamped on insert, so Submit's own call and the sweep do not overlap,
+	// and a vendor is not polled every minute for one case): sessions the customer has not finished
+	// cannot crowd newer submissions out of the batch, and two sweepers do not take the same rows.
+	rows, err := s.pool.Query(ctx, `UPDATE compliance.cases SET last_polled_at=now() WHERE id IN (
+	  SELECT id FROM compliance.cases WHERE status='submitted'
+	    AND (last_polled_at IS NULL OR last_polled_at < now() - interval '30 seconds')
+	  ORDER BY last_polled_at NULLS FIRST, submitted_at LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING `+caseCols, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -203,4 +216,16 @@ func (s *Store) RequestApplied(ctx context.Context, requestID id.ID) (bool, erro
 	var done bool
 	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM compliance.events WHERE request_id=$1)`, requestID).Scan(&done)
 	return done, err
+}
+
+func (s *Store) SaveProgress(ctx context.Context, c domain.Case) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE compliance.cases SET provider_session=$3, action_url=$4, identity_verified=$5, version=version+1
+	  WHERE id=$1 AND version=$2 AND status='submitted'`, c.ID, c.Version, nullable(c.ProviderSession), nullable(c.ActionURL), c.IdentityVerified)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return domain.ErrConcurrent
+	}
+	return nil
 }
