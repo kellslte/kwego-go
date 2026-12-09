@@ -29,17 +29,17 @@ These were learned in this codebase's reviews and incidents. **Every one becomes
 
 **Policy and safety**
 
-16. **One eligibility chain** decides every money-moving action, with a reason code logged.
+16. **[enforced]** (payout) **One eligibility chain** decides every money-moving action, with a reason code logged; a test requires a rule for every action.
 17. **[enforced]** (payout providers only) **Readiness fails closed**: an enabled row is not operational readiness; missing configuration means not ready.
-18. Capabilities default to **off**; kill switches exist for every provider and money path.
-19. **[enforced]** (payout resolutions only) Money-affecting control changes need four-eyes approval and leave history.
-20. Transaction access approval (super admin) precedes transacting.
+18. **[enforced]** (payout, funding switches) Capabilities default to **off**; closing a switch is immediate and opening one needs a second person.
+19. **[enforced]** Money-affecting control changes and payout resolutions need four-eyes approval (checked in the domain and by a database constraint) and leave append-only history.
+20. **[enforced]** Blocking a party is immediate; restoring transaction access needs a second person.
 21. Every execution path, not only the happy one, holds the guard: direct calls, alternative routes, retries, workers.
 
 **Data**
 
 22. **[enforced]** Financial rows are never deleted by cascade; accounts are closed, not erased.
-23. Personal and KYC data is encrypted at rest, never logged, and never returned beyond what the client needs.
+23. **[enforced]** (KYC submissions, staff authenticator secrets, queued messages) Personal data is encrypted at rest and never logged; viewing it is permissioned and audited.
 24. Verification evidence is bound to the exact bank, account, name, country and environment it was obtained for.
 25. A name match is exact or refused; a near match is refused.
 26. No secrets in the database, the repository or logs.

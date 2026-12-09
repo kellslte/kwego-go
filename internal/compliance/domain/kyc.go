@@ -1,0 +1,124 @@
+// Package domain holds KYC: tiers, cases and what a provider's answer means. No I/O.
+package domain
+
+import (
+	"errors"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+)
+
+// Tier is how far a party has been verified. Higher tiers unlock higher limits (eligibility).
+type Tier int
+
+const (
+	Tier0 Tier = 0 // email/phone only
+	Tier1 Tier = 1 // identity details verified
+	Tier2 Tier = 2 // document and address verified
+)
+
+type Status string
+
+const (
+	Submitted    Status = "submitted"     // waiting for a provider answer (or a retry of one)
+	ManualReview Status = "manual_review" // a person decides, four-eyes
+	Approved     Status = "approved"
+	Rejected     Status = "rejected"
+)
+
+var (
+	ErrInvalid       = errors.New("compliance: submission is not valid")
+	ErrNotUpgrade    = errors.New("compliance: that tier is not above the current one")
+	ErrCaseOpen      = errors.New("compliance: a verification is already in progress")
+	ErrNotFound      = errors.New("compliance: not found")
+	ErrNotReviewable = errors.New("compliance: the case is not waiting for review")
+	ErrConcurrent    = errors.New("compliance: the record changed underneath us")
+)
+
+// Submission is personal data. It is only ever held in memory, passed to a provider, and sealed
+// for storage; it is never logged and never part of a Case.
+type Submission struct {
+	FullName       string
+	DateOfBirth    string // YYYY-MM-DD
+	Country        string // ISO 3166-1 alpha-2
+	DocumentType   string // required for tier 2
+	DocumentNumber string // required for tier 2
+	Address        string // required for tier 2
+}
+
+func (s Submission) Validate(target Tier, now time.Time) error {
+	name := strings.TrimSpace(s.FullName)
+	if name == "" || utf8.RuneCountInString(name) > 120 || len(s.Country) != 2 || s.Country != strings.ToUpper(s.Country) {
+		return ErrInvalid
+	}
+	dob, err := time.Parse("2006-01-02", s.DateOfBirth)
+	if err != nil || dob.Year() < 1900 || dob.After(now) {
+		return ErrInvalid
+	}
+	if target >= Tier2 {
+		if s.DocumentType == "" || s.DocumentNumber == "" || len(s.DocumentNumber) > 50 || strings.TrimSpace(s.Address) == "" || len(s.Address) > 300 {
+			return ErrInvalid
+		}
+	}
+	return nil
+}
+
+type Case struct {
+	ID          id.ID
+	Party       id.ID
+	Target      Tier
+	Status      Status
+	ProviderRef string // our case id, sent as the provider's idempotency reference
+	Reason      string // reason code, never personal data
+	SubmittedAt time.Time
+	DecidedAt   *time.Time
+	Version     int64
+}
+
+func NewCase(cid, party id.ID, target Tier, now time.Time) (Case, error) {
+	if target < Tier1 || target > Tier2 {
+		return Case{}, ErrInvalid
+	}
+	return Case{ID: cid, Party: party, Target: target, Status: Submitted, ProviderRef: cid.String(), SubmittedAt: now}, nil
+}
+
+// Outcome is a provider answer reduced to what we act on.
+type Outcome string
+
+const (
+	Verified Outcome = "verified"
+	Failed   Outcome = "failed"
+	Review   Outcome = "review"
+)
+
+// Apply moves a submitted case on a provider outcome. Anything that is not a clear verified or
+// failed answer goes to a person; the system never approves on an unclear answer.
+func (c Case) Apply(o Outcome, reason string, now time.Time) (Case, error) {
+	if c.Status != Submitted {
+		return Case{}, ErrNotReviewable
+	}
+	c.Reason = reason
+	switch o {
+	case Verified:
+		c.Status, c.DecidedAt = Approved, &now
+	case Failed:
+		c.Status, c.DecidedAt = Rejected, &now
+	default:
+		c.Status = ManualReview
+	}
+	return c, nil
+}
+
+// Decide is the four-eyes result of a manual review.
+func (c Case) Decide(approve bool, now time.Time) (Case, error) {
+	if c.Status != ManualReview {
+		return Case{}, ErrNotReviewable
+	}
+	c.Status, c.DecidedAt = Rejected, &now
+	if approve {
+		c.Status = Approved
+	}
+	return c, nil
+}

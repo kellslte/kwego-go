@@ -1,0 +1,206 @@
+// Package postgres persists KYC cases, standing and the compliance audit trail.
+package postgres
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kwegofx/kwegofx/internal/compliance/app"
+	"github.com/kwegofx/kwegofx/internal/compliance/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+)
+
+type Store struct{ pool *pgxpool.Pool }
+
+func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+
+var _ app.Store = (*Store)(nil)
+
+type execer interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func addEvent(ctx context.Context, q execer, e app.Event) error {
+	_, err := q.Exec(ctx, `INSERT INTO compliance.events (party_id,case_id,request_id,actor,action,detail,at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		e.Party, e.Case, e.RequestID, e.Actor, e.Action, e.Detail, e.At)
+	return err
+}
+
+func isUnique(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "23505"
+}
+
+func (s *Store) InsertCase(ctx context.Context, c domain.Case, sealed string, e app.Event) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `INSERT INTO compliance.cases (id,party_id,target_tier,status,provider_ref,pii_sealed,submitted_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		c.ID, c.Party, int(c.Target), string(c.Status), c.ProviderRef, sealed, c.SubmittedAt); err != nil {
+		if isUnique(err) {
+			return domain.ErrCaseOpen
+		}
+		return err
+	}
+	if err := addEvent(ctx, tx, e); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+const caseCols = `id,party_id,target_tier,status,provider_ref,reason_code,submitted_at,decided_at,version,pii_sealed`
+
+func scanCase(row pgx.Row) (domain.Case, string, error) {
+	var c domain.Case
+	var tier int
+	var st string
+	var ref, reason *string
+	var sealed string
+	if err := row.Scan(&c.ID, &c.Party, &tier, &st, &ref, &reason, &c.SubmittedAt, &c.DecidedAt, &c.Version, &sealed); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Case{}, "", domain.ErrNotFound
+		}
+		return domain.Case{}, "", err
+	}
+	c.Target, c.Status = domain.Tier(tier), domain.Status(st)
+	if ref != nil {
+		c.ProviderRef = *ref
+	}
+	if reason != nil {
+		c.Reason = *reason
+	}
+	return c, sealed, nil
+}
+
+func (s *Store) GetCase(ctx context.Context, cid id.ID) (domain.Case, string, error) {
+	return scanCase(s.pool.QueryRow(ctx, `SELECT `+caseCols+` FROM compliance.cases WHERE id=$1`, cid))
+}
+
+func (s *Store) SaveCase(ctx context.Context, before, after domain.Case, e app.Event, raiseTo domain.Tier) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `UPDATE compliance.cases SET status=$3, reason_code=$4, decided_at=$5, version=version+1 WHERE id=$1 AND version=$2`,
+		before.ID, before.Version, string(after.Status), nullable(after.Reason), after.DecidedAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return domain.ErrConcurrent
+	}
+	if raiseTo > 0 {
+		// Lock the row, then only ever raise: a late approval of a lower tier cannot lower a higher one.
+		if _, err := tx.Exec(ctx, `INSERT INTO compliance.standing (party_id,tier,updated_at) VALUES ($1,$2,$3)
+		  ON CONFLICT (party_id) DO UPDATE SET tier = GREATEST(compliance.standing.tier, EXCLUDED.tier), updated_at = EXCLUDED.updated_at, version = compliance.standing.version + 1`,
+			before.Party, int(raiseTo), e.At); err != nil {
+			return err
+		}
+	}
+	if err := addEvent(ctx, tx, e); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func nullable(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func (s *Store) Standing(ctx context.Context, party id.ID) (app.Standing, error) {
+	var tier int
+	var blocked bool
+	err := s.pool.QueryRow(ctx, `SELECT tier, access_blocked FROM compliance.standing WHERE party_id=$1`, party).Scan(&tier, &blocked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.Standing{Tier: domain.Tier0}, nil // never assessed: tier 0, not blocked
+	}
+	return app.Standing{Tier: domain.Tier(tier), Blocked: blocked}, err
+}
+
+func (s *Store) BlockMarker(ctx context.Context, party id.ID) (int64, error) {
+	var m int64
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(max(seq),0) FROM compliance.events WHERE party_id=$1 AND action='access_blocked'`, party).Scan(&m)
+	return m, err
+}
+
+func (s *Store) SetBlocked(ctx context.Context, party id.ID, blocked bool, e app.Event, expectMarker int64) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// Serialise with other changes to this party's standing (a block racing an unblock).
+	if _, err := tx.Exec(ctx, `INSERT INTO compliance.standing (party_id,updated_at) VALUES ($1,$2) ON CONFLICT (party_id) DO NOTHING`, party, e.At); err != nil {
+		return false, err
+	}
+	var cur bool
+	if err := tx.QueryRow(ctx, `SELECT access_blocked FROM compliance.standing WHERE party_id=$1 FOR UPDATE`, party).Scan(&cur); err != nil {
+		return false, err
+	}
+	if blocked && cur {
+		return false, nil // already blocked: no second event, so a pending unblock approval stays valid
+	}
+	if e.RequestID != nil { // a repeat of an approval that already took effect is a no-op
+		var done bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM compliance.events WHERE request_id=$1 AND action=$2)`, *e.RequestID, e.Action).Scan(&done); err != nil {
+			return false, err
+		}
+		if done {
+			return false, nil
+		}
+	}
+	if err := addEvent(ctx, tx, e); err != nil {
+		if isUnique(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !blocked {
+		var latest int64
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(max(seq),0) FROM compliance.events WHERE party_id=$1 AND action='access_blocked'`, party).Scan(&latest); err != nil {
+			return false, err
+		}
+		if latest != expectMarker {
+			return false, app.ErrStaleApproval
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE compliance.standing SET access_blocked=$2, updated_at=$3, version=version+1 WHERE party_id=$1`, party, blocked, e.At); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
+}
+
+func (s *Store) Submitted(ctx context.Context, limit int) ([]domain.Case, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+caseCols+` FROM compliance.cases WHERE status='submitted' ORDER BY submitted_at LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Case
+	for rows.Next() {
+		c, _, err := scanCase(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddEvent(ctx context.Context, e app.Event) error { return addEvent(ctx, s.pool, e) }
+
+func (s *Store) RequestApplied(ctx context.Context, requestID id.ID) (bool, error) {
+	var done bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM compliance.events WHERE request_id=$1)`, requestID).Scan(&done)
+	return done, err
+}

@@ -11,6 +11,7 @@ import (
 	"github.com/kwegofx/kwegofx/internal/payout/app"
 	"github.com/kwegofx/kwegofx/internal/payout/domain"
 	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 // memRepo is an in-memory Repository with the same optimistic-locking and
@@ -364,7 +365,7 @@ type eligibility struct {
 	err error
 }
 
-func (e *eligibility) Check(context.Context, id.ID, string) error {
+func (e *eligibility) Check(context.Context, id.ID, string, money.Money) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.err

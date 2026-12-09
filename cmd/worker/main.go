@@ -48,7 +48,19 @@ func run(log *slog.Logger) error {
 	}
 
 	clk := clock.System{}
-	payout, err := bootstrap.BuildPayout(pool, cfg, bootstrap.Ports{}, log, clk)
+	var ports bootstrap.Ports
+	var coreJobs []jobs.Job
+	if len(cfg.EncryptionKeys) > 0 {
+		core, err := bootstrap.BuildCore(ctx, pool, cfg, log, clk, bootstrap.CoreProviders{})
+		if err != nil {
+			return err
+		}
+		ports.Eligibility = core.PayoutEligibility()
+		coreJobs = core.Jobs(cfg)
+	} else {
+		log.Warn("KWEGO_ENCRYPTION_KEYS is not set: message relay, approval and KYC sweeps are off, and payouts fail closed")
+	}
+	payout, err := bootstrap.BuildPayout(pool, cfg, ports, log, clk)
 	if err != nil {
 		return err
 	}
@@ -82,7 +94,7 @@ func run(log *slog.Logger) error {
 	}()
 
 	log.Info("worker started", "sweep_every", cfg.SweepEvery.String(), "audit_every", cfg.AuditEvery.String(), "providers", len(cfg.Providers))
-	jobs.Runner{Log: log, Metrics: reg, Clock: clk}.Run(ctx, payout.Jobs(cfg, reg, clk)...)
+	jobs.Runner{Log: log, Metrics: reg, Clock: clk}.Run(ctx, append(payout.Jobs(cfg, reg, clk), coreJobs...)...)
 	log.Info("worker stopped")
 	select {
 	case err := <-serveErr:

@@ -41,7 +41,17 @@ func run(log *slog.Logger) error {
 		return errors.New("cannot create the database pool")
 	}
 	defer pool.Close()
-	payout, err := bootstrap.BuildPayout(pool, cfg, bootstrap.Ports{}, log, clock.System{})
+	var ports bootstrap.Ports
+	if len(cfg.EncryptionKeys) > 0 {
+		core, err := bootstrap.BuildCore(ctx, pool, cfg, log, clock.System{}, bootstrap.CoreProviders{})
+		if err != nil {
+			return err
+		}
+		ports.Eligibility = core.PayoutEligibility()
+	} else {
+		log.Warn("KWEGO_ENCRYPTION_KEYS is not set: identity, compliance and eligibility are off, so payouts fail closed")
+	}
+	payout, err := bootstrap.BuildPayout(pool, cfg, ports, log, clock.System{})
 	if err != nil {
 		return err
 	}

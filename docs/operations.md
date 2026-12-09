@@ -34,3 +34,15 @@ The worker refuses to start, and the API's `/readyz` returns 503, while any of t
 ## Webhook reference rule
 
 A dialect may set `ProviderEvent.StrictRef` when the provider's webhook id is the same id it returned at acceptance. A settlement naming a different id is then held as a conflict (202, logged) instead of settling. Leave it off unless the provider's documentation confirms the ids are the same everywhere.
+
+## Identity-side contexts
+
+Set `KWEGO_ENCRYPTION_KEYS` (`id:base64` of 32 random bytes, comma separated) and `KWEGO_ENCRYPTION_KEY_CURRENT`. To rotate: add a new key, make it current, redeploy; old data still opens with the old key. Never remove a key while data sealed with it exists. Without keys the API and worker start with payouts failing closed.
+
+Create the first staff member with `KWEGO_STAFF_PASSWORD=... go run ./cmd/staffadmin -email ... -name ... -roles controls_admin`. The authenticator URI is printed once.
+
+Opening payouts: a `controls_admin` requests `payout.enabled=true` and a per-tier limit such as `payout.limit.t1.ngn`; a different `controls_approver` approves. Until both exist, eligibility refuses (`capability_off`, `limit_not_set`). Closing the switch needs no approval.
+
+Worker jobs: `identity_message_relay` (queued codes; failures retry with backoff; no real sender is wired yet, so messages wait in `platform.outbox`), `approval_sweep` (expires stale requests, retries approved ones whose owner failed), `kyc_sweep` (retries cases waiting on a provider). An approval stuck in `approved` or a KYC case stuck in `submitted` means a provider or owner is failing: check the `apply_failed` event or provider connectivity.
+
+A staff member locked out by repeated bad sign-ins: `go run ./cmd/staffadmin -unlock EMAIL -operator NAME`. Enrolment needs `-operator NAME` too; both are written to `staff.events`.

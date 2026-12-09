@@ -4,6 +4,7 @@
 package bootstrap
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"github.com/kwegofx/kwegofx/internal/platform/money"
@@ -45,6 +46,12 @@ type Config struct {
 	SweepEvery  time.Duration
 	AuditEvery  time.Duration
 	AuditWindow time.Duration
+	RelayEvery  time.Duration
+
+	// EncryptionKeys seal personal data and queued messages at rest. CurrentKey seals new data;
+	// the others only open old data (rotation). Required to run the identity-side contexts.
+	EncryptionKeys map[string][]byte
+	CurrentKey     string
 }
 
 const minSecret = 16
@@ -57,6 +64,9 @@ const minSecret = 16
 //	KWEGO_SWEEP_EVERY             payout sweep period           (default 15s, minimum 1s)
 //	KWEGO_AUDIT_EVERY             ledger audit period           (default 1h, minimum 1m)
 //	KWEGO_AUDIT_WINDOW            how far back an audit looks   (default 48h)
+//	KWEGO_RELAY_EVERY             message relay period          (default 10s, minimum 1s)
+//	KWEGO_ENCRYPTION_KEYS         ID:BASE64 list of 32-byte keys, e.g. k1:...,k2:...  (never logged)
+//	KWEGO_ENCRYPTION_KEY_CURRENT  the ID in that list that seals new data
 //	KWEGO_PAYOUT_CURRENCIES       CODE:EXPONENT list, e.g. GBP:2,NGN:2 (required with a provider)
 //	KWEGO_PROVIDERS               comma list of enabled providers, from the catalog
 //	KWEGO_PROVIDER_<NAME>_BASE_URL, _KEY_ID, _SECRET, _WEBHOOK_SECRETS (comma list), _ALLOW_INSECURE
@@ -81,6 +91,27 @@ func LoadConfig(env func(string) string) (Config, error) {
 	}
 	if c.AuditWindow, err = duration(env, "KWEGO_AUDIT_WINDOW", 48*time.Hour, time.Hour); err != nil {
 		return Config{}, err
+	}
+	if c.RelayEvery, err = duration(env, "KWEGO_RELAY_EVERY", 10*time.Second, time.Second); err != nil {
+		return Config{}, err
+	}
+	if raw := env("KWEGO_ENCRYPTION_KEYS"); raw != "" {
+		c.EncryptionKeys = map[string][]byte{}
+		for _, spec := range split(raw) {
+			kid, b64, ok := strings.Cut(spec, ":")
+			key, derr := base64.StdEncoding.DecodeString(b64)
+			if !ok || kid == "" || derr != nil || len(key) != 32 {
+				return Config{}, errors.New("KWEGO_ENCRYPTION_KEYS: use ID:BASE64 pairs, each key exactly 32 bytes")
+			}
+			if _, dup := c.EncryptionKeys[kid]; dup {
+				return Config{}, errors.New("KWEGO_ENCRYPTION_KEYS: a key id appears twice")
+			}
+			c.EncryptionKeys[kid] = key
+		}
+		c.CurrentKey = env("KWEGO_ENCRYPTION_KEY_CURRENT")
+		if _, ok := c.EncryptionKeys[c.CurrentKey]; !ok {
+			return Config{}, errors.New("KWEGO_ENCRYPTION_KEY_CURRENT must name a key in KWEGO_ENCRYPTION_KEYS")
+		}
 	}
 	for _, spec := range split(env("KWEGO_PAYOUT_CURRENCIES")) {
 		code, exp, ok := strings.Cut(spec, ":")

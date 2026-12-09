@@ -11,11 +11,13 @@ import (
 	"github.com/kwegofx/kwegofx/internal/identity/domain"
 	"github.com/kwegofx/kwegofx/internal/platform/clock"
 	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/ratelimit"
 )
 
 type Deps struct {
 	Store    Store
 	Hasher   PasswordHasher
+	Limiter  Limiter
 	Secrets  Secrets
 	Notifier Notifier
 	Clock    clock.Clock
@@ -31,7 +33,7 @@ type Service struct {
 }
 
 func NewService(d Deps) (*Service, error) {
-	h, err := d.Hasher.Hash("not-a-real-password-just-for-timing")
+	h, err := d.Hasher.Hash(context.Background(), "not-a-real-password-just-for-timing")
 	if err != nil {
 		return nil, err
 	}
@@ -55,6 +57,9 @@ func (s *Service) Register(ctx context.Context, email string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.limits(ctx, "register", e, 10, hour, 5, hour); err != nil {
+		return err
+	}
 	now := s.d.Clock.Now()
 	p, err := domain.NewParty(s.d.IDs.New(), e, []domain.Role{domain.RoleCustomer}, now)
 	if err != nil {
@@ -62,7 +67,7 @@ func (s *Service) Register(ctx context.Context, email string) error {
 	}
 	// A placeholder nobody knows keeps the credential row valid until VerifyEmail sets the real
 	// password. It is hashed on both paths so a new and an existing address cost the same.
-	hash, err := s.d.Hasher.Hash(s.d.Secrets.Token())
+	hash, err := s.d.Hasher.Hash(ctx, s.d.Secrets.Token())
 	if err != nil {
 		return err
 	}
@@ -93,6 +98,9 @@ func (s *Service) Register(ctx context.Context, email string) error {
 func (s *Service) ResendEmailCode(ctx context.Context, email string) error {
 	e, err := domain.NormalizeEmail(email)
 	if err != nil {
+		return err
+	}
+	if err := s.limits(ctx, "resend", e, 10, hour, 5, hour); err != nil {
 		return err
 	}
 	p, err := s.d.Store.GetPartyByEmail(ctx, e)
@@ -167,11 +175,14 @@ func (s *Service) attempt(ctx context.Context, party id.ID, purpose domain.Purpo
 // addresses. A weak password does not burn a valid code.
 func (s *Service) VerifyEmail(ctx context.Context, email, code, password string) error {
 	e, nerr := domain.NormalizeEmail(email)
+	if err := s.limits(ctx, "verify", e, 30, 10*time.Minute, 20, hour); err != nil {
+		return err
+	}
 	if perr := domain.CheckPassword(password, e); perr != nil {
 		return perr
 	}
 	fail := func() error {
-		s.d.Hasher.Verify(password, s.dummy) // every failure costs one hash
+		s.burn(ctx, password) // every failure costs one hash
 		return ErrVerificationFailed
 	}
 	if nerr != nil {
@@ -184,7 +195,7 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, password string)
 	if err := s.attempt(ctx, p.ID, domain.PurposeEmail, e, code); err != nil {
 		return fail()
 	}
-	hash, err := s.d.Hasher.Hash(password)
+	hash, err := s.d.Hasher.Hash(ctx, password)
 	if err != nil {
 		return err
 	}
@@ -198,6 +209,10 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, password string)
 // StartPhoneVerification records the number and sends a code to it. The caller is an
 // authenticated party acting on itself.
 func (s *Service) StartPhoneVerification(ctx context.Context, party id.ID, phone string) error {
+	// At most five distinct sends a day per account, and ten an hour per source: caps SMS pumping.
+	if err := s.limits(ctx, "phone", party.String(), 10, hour, 5, day); err != nil {
+		return err
+	}
 	n, err := domain.NormalizePhone(phone)
 	if err != nil {
 		return err
@@ -209,6 +224,9 @@ func (s *Service) StartPhoneVerification(ctx context.Context, party id.ID, phone
 }
 
 func (s *Service) VerifyPhone(ctx context.Context, party id.ID, code string) error {
+	if err := s.limits(ctx, "phoneverify", party.String(), 30, 10*time.Minute, 20, hour); err != nil {
+		return err
+	}
 	p, err := s.d.Store.GetParty(ctx, party)
 	if err != nil {
 		return ErrVerificationFailed
@@ -224,6 +242,36 @@ func (s *Service) VerifyPhone(ctx context.Context, party id.ID, code string) err
 		return ErrVerificationFailed // do not reveal that the number is verified on another account
 	}
 	return err
+}
+
+// burn spends one password hash and ignores the result: it keeps the paths that do not verify a real
+// password as slow as the ones that do, so timing does not reveal which accounts exist.
+func (s *Service) burn(ctx context.Context, password string) {
+	_, _, _ = s.d.Hasher.Verify(ctx, password, s.dummy)
+}
+
+// Request limits. Keys never depend on whether an account exists, so being limited reveals nothing.
+const (
+	hour = time.Hour
+	day  = 24 * time.Hour
+)
+
+func (s *Service) allow(ctx context.Context, key string, limit int, period time.Duration) error {
+	if !s.d.Limiter.Allow(ctx, key, limit, period) {
+		return ErrRateLimited
+	}
+	return nil
+}
+
+// limits applies a per-source and a per-target limit for an operation.
+func (s *Service) limits(ctx context.Context, op, target string, srcLimit int, srcPeriod time.Duration, tgtLimit int, tgtPeriod time.Duration) error {
+	if err := s.allow(ctx, op+":src:"+ratelimit.Source(ctx), srcLimit, srcPeriod); err != nil {
+		return err
+	}
+	if target == "" {
+		return nil
+	}
+	return s.allow(ctx, op+":tgt:"+target, tgtLimit, tgtPeriod)
 }
 
 const maxAttempts = 3
@@ -249,30 +297,88 @@ func (s *Service) saveParty(ctx context.Context, party id.ID, fn func(domain.Par
 	return ErrConcurrentUpdate
 }
 
+// RequestPasswordReset mails a reset code to a verified account. It answers the same way for every
+// address. A reset is also how an owner gets back into an account an attacker keeps locking: the
+// email code is the out-of-band proof, and it clears the lock.
+func (s *Service) RequestPasswordReset(ctx context.Context, email string) error {
+	e, err := domain.NormalizeEmail(email)
+	if err != nil {
+		return err
+	}
+	if err := s.limits(ctx, "reset", e, 10, hour, 5, hour); err != nil {
+		return err
+	}
+	p, err := s.d.Store.GetPartyByEmail(ctx, e)
+	if err != nil || !p.EmailVerified() || p.Status == domain.Closed {
+		return nil
+	}
+	if err := s.issue(ctx, p.ID, domain.PurposeReset, e); err != nil && !errors.Is(err, ErrThrottled) {
+		s.d.Log.Warn("password reset code failed", "party", p.ID, "err", err)
+	}
+	return nil
+}
+
+// ResetPassword sets a new password on proof of the emailed code, clears the lockout and ends every
+// session (whoever held the old password or a stolen token is signed out).
+func (s *Service) ResetPassword(ctx context.Context, email, code, password string) error {
+	e, nerr := domain.NormalizeEmail(email)
+	if err := s.limits(ctx, "resetverify", e, 30, 10*time.Minute, 20, hour); err != nil {
+		return err
+	}
+	if perr := domain.CheckPassword(password, e); perr != nil {
+		return perr
+	}
+	fail := func() error { s.burn(ctx, password); return ErrVerificationFailed }
+	if nerr != nil {
+		return fail()
+	}
+	p, err := s.d.Store.GetPartyByEmail(ctx, e)
+	if err != nil || !p.EmailVerified() || p.Status == domain.Closed {
+		return fail()
+	}
+	if err := s.attempt(ctx, p.ID, domain.PurposeReset, e, code); err != nil {
+		return fail()
+	}
+	hash, err := s.d.Hasher.Hash(ctx, password)
+	if err != nil {
+		return err
+	}
+	if err := s.d.Store.SetPassword(ctx, p.ID, hash); err != nil {
+		return err
+	}
+	return s.d.Store.RevokeSessions(ctx, p.ID, s.d.Clock.Now())
+}
+
 // Login checks the password and opens a session. Unknown email, wrong password and a
 // locked account all answer ErrInvalidCredentials after the same amount of hashing.
 func (s *Service) Login(ctx context.Context, email, password, device string) (Tokens, error) {
 	e, err := domain.NormalizeEmail(email)
+	if lerr := s.limits(ctx, "login", e, 30, 10*time.Minute, 20, 10*time.Minute); lerr != nil {
+		return Tokens{}, lerr
+	}
 	if err != nil || len(password) > domain.MaxPassword*4 { // bound the work a caller can request
-		s.d.Hasher.Verify("x", s.dummy)
+		s.burn(ctx, "x")
 		return Tokens{}, ErrInvalidCredentials
 	}
 	now := s.d.Clock.Now()
 	p, err := s.d.Store.GetPartyByEmail(ctx, e)
 	if err != nil {
-		s.d.Hasher.Verify(password, s.dummy)
+		s.burn(ctx, password)
 		return Tokens{}, ErrInvalidCredentials
 	}
 	cred, err := s.d.Store.GetCredential(ctx, p.ID)
 	if err != nil {
-		s.d.Hasher.Verify(password, s.dummy)
+		s.burn(ctx, password)
 		return Tokens{}, ErrInvalidCredentials
 	}
 	if cred.Locked(now) {
-		s.d.Hasher.Verify(password, s.dummy)
+		s.burn(ctx, password)
 		return Tokens{}, ErrInvalidCredentials
 	}
-	ok, rehash := s.d.Hasher.Verify(password, cred.Hash)
+	ok, rehash, herr := s.d.Hasher.Verify(ctx, password, cred.Hash)
+	if herr != nil {
+		return Tokens{}, herr
+	}
 	if !ok {
 		if err := s.d.Store.RecordLoginFailure(ctx, p.ID, now); err != nil {
 			s.d.Log.Error("could not record a failed login", "party", p.ID, "err", err) // lockout depends on this
@@ -285,7 +391,7 @@ func (s *Service) Login(ctx context.Context, email, password, device string) (To
 	}
 	next := cred.RecordSuccess()
 	if rehash {
-		if h, herr := s.d.Hasher.Hash(password); herr == nil {
+		if h, herr := s.d.Hasher.Hash(ctx, password); herr == nil {
 			next = next.WithHash(h)
 		}
 	}
@@ -376,4 +482,20 @@ func (s *Service) Suspend(ctx context.Context, party id.ID) error {
 		return err
 	}
 	return s.d.Store.RevokeSessions(ctx, party, s.d.Clock.Now())
+}
+
+// Standing is the account facts other contexts (eligibility, compliance) need, read fresh.
+type Standing struct {
+	Active        bool // can sign in: not pending, suspended or closed
+	EmailVerified bool
+	PhoneVerified bool
+}
+
+// Standing reads a party's standing. An unknown party is ErrNotFound; callers treat any error as refusal.
+func (s *Service) Standing(ctx context.Context, party id.ID) (Standing, error) {
+	p, err := s.d.Store.GetParty(ctx, party)
+	if err != nil {
+		return Standing{}, err
+	}
+	return Standing{Active: p.CanSignIn(), EmailVerified: p.EmailVerified(), PhoneVerified: p.PhoneVerified()}, nil
 }

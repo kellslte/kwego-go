@@ -171,18 +171,18 @@ func (s *Store) SaveChallenge(ctx context.Context, before, after domain.Challeng
 	return saved(tag, err)
 }
 
-const sessCols = `id, party_id, access_hash, access_expires, refresh_hash, prev_refresh_hash, refresh_expires, device_label, created_at, revoked_at, version`
+const sessCols = `id, party_id, access_hash, access_expires, refresh_hash, refresh_expires, device_label, created_at, revoked_at, version`
 
 func scanSession(row pgx.Row) (domain.Session, error) {
 	var s domain.Session
-	err := row.Scan(&s.ID, &s.Party, &s.AccessHash, &s.AccessExpires, &s.RefreshHash, &s.PrevRefreshHash, &s.RefreshExpires,
+	err := row.Scan(&s.ID, &s.Party, &s.AccessHash, &s.AccessExpires, &s.RefreshHash, &s.RefreshExpires,
 		&s.DeviceLabel, &s.CreatedAt, &s.RevokedAt, &s.Version)
 	return s, notFound(err)
 }
 
 func (s *Store) InsertSession(ctx context.Context, x domain.Session) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO identity.sessions (`+sessCols[:len(sessCols)-len(", version")]+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		x.ID, x.Party, x.AccessHash, x.AccessExpires, x.RefreshHash, x.PrevRefreshHash, x.RefreshExpires, x.DeviceLabel, x.CreatedAt, x.RevokedAt)
+	_, err := s.pool.Exec(ctx, `INSERT INTO identity.sessions (`+sessCols[:len(sessCols)-len(", version")]+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		x.ID, x.Party, x.AccessHash, x.AccessExpires, x.RefreshHash, x.RefreshExpires, x.DeviceLabel, x.CreatedAt, x.RevokedAt)
 	return err
 }
 
@@ -190,19 +190,40 @@ func (s *Store) SessionByAccess(ctx context.Context, hash []byte) (domain.Sessio
 	return scanSession(s.pool.QueryRow(ctx, `SELECT `+sessCols+` FROM identity.sessions WHERE access_hash=$1`, hash))
 }
 
+// SessionByRefresh finds the session a refresh token belongs to: reused is true when the token is
+// one the session has already spent (at any earlier rotation).
 func (s *Store) SessionByRefresh(ctx context.Context, hash []byte) (domain.Session, bool, error) {
-	x, err := scanSession(s.pool.QueryRow(ctx, `SELECT `+sessCols+` FROM identity.sessions WHERE refresh_hash=$1 OR prev_refresh_hash=$1`, hash))
-	if err != nil {
+	x, err := scanSession(s.pool.QueryRow(ctx, `SELECT `+sessCols+` FROM identity.sessions WHERE refresh_hash=$1`, hash))
+	if err == nil {
+		return x, false, nil
+	}
+	if !errors.Is(err, app.ErrNotFound) {
 		return domain.Session{}, false, err
 	}
-	return x, string(x.PrevRefreshHash) == string(hash) && string(x.RefreshHash) != string(hash), nil
+	x, err = scanSession(s.pool.QueryRow(ctx, `SELECT `+sessCols+` FROM identity.sessions WHERE id = (SELECT session_id FROM identity.spent_refresh WHERE hash=$1)`, hash))
+	return x, err == nil, err
 }
 
+// SaveSession is version-checked. When the refresh token changes, the old one joins the spent set in
+// the same transaction, so there is no window in which a replaced token is neither current nor spent.
 func (s *Store) SaveSession(ctx context.Context, before, after domain.Session) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE identity.sessions SET access_hash=$3, access_expires=$4, refresh_hash=$5, prev_refresh_hash=$6,
-		refresh_expires=$7, revoked_at=$8, version=version+1 WHERE id=$1 AND version=$2`,
-		before.ID, before.Version, after.AccessHash, after.AccessExpires, after.RefreshHash, after.PrevRefreshHash, after.RefreshExpires, after.RevokedAt)
-	return saved(tag, err)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `UPDATE identity.sessions SET access_hash=$3, access_expires=$4, refresh_hash=$5,
+		refresh_expires=$6, revoked_at=$7, version=version+1 WHERE id=$1 AND version=$2`,
+		before.ID, before.Version, after.AccessHash, after.AccessExpires, after.RefreshHash, after.RefreshExpires, after.RevokedAt)
+	if err := saved(tag, err); err != nil {
+		return err
+	}
+	if string(before.RefreshHash) != string(after.RefreshHash) {
+		if _, err := tx.Exec(ctx, `INSERT INTO identity.spent_refresh (hash, session_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, before.RefreshHash, before.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) RevokeSessions(ctx context.Context, party id.ID, now time.Time) error {

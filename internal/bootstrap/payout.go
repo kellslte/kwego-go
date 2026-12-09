@@ -60,8 +60,8 @@ var errNotWired = errors.New("payout: this dependency is not wired in this build
 
 type notWired struct{}
 
-func (notWired) Get(context.Context, id.ID) (app.Quote, error) { return app.Quote{}, errNotWired }
-func (notWired) Check(context.Context, id.ID, string) error    { return errNotWired }
+func (notWired) Get(context.Context, id.ID) (app.Quote, error)           { return app.Quote{}, errNotWired }
+func (notWired) Check(context.Context, id.ID, string, money.Money) error { return errNotWired }
 
 type notWiredBeneficiaries struct{}
 

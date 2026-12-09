@@ -145,19 +145,19 @@ func (s *Service) ref(p domain.Payout) LedgerRef {
 // `reserving` means another caller is mid-reservation (retry shortly); a
 // definitive refusal returns ErrInsufficientFunds on every call, first or retry.
 func (s *Service) RequestPayout(ctx context.Context, party, quote id.ID) (domain.Payout, error) {
-	if err := s.d.Eligibility.Check(ctx, party, ActionPayout); err != nil {
-		if errors.Is(err, ErrNotEligible) {
-			return domain.Payout{}, err
-		}
-		s.d.Log.Warn("eligibility could not be determined", "party", party, "err", err)
-		return domain.Payout{}, ErrPolicyUnavailable // fail closed, retryable, no internal detail in the error
-	}
 	q, err := s.d.Quotes.Get(ctx, quote)
 	if err != nil {
 		return domain.Payout{}, err
 	}
 	if q.Party != party {
 		return domain.Payout{}, ErrQuoteNotFound // never reveal that another party's quote exists
+	}
+	if err := s.d.Eligibility.Check(ctx, party, ActionPayout, q.Amount); err != nil {
+		if errors.Is(err, ErrNotEligible) {
+			return domain.Payout{}, err
+		}
+		s.d.Log.Warn("eligibility could not be determined", "party", party, "err", err)
+		return domain.Payout{}, ErrPolicyUnavailable // fail closed, retryable, no internal detail in the error
 	}
 
 	p, err := s.d.Repo.GetByQuote(ctx, quote)
@@ -365,7 +365,7 @@ func (s *Service) SubmitPayout(ctx context.Context, payout id.ID) error {
 	if err != nil {
 		return err // ErrProviderUnavailable: stay reserved, retry later
 	}
-	if err := s.d.Eligibility.Check(ctx, p.Party, ActionPayout); err != nil {
+	if err := s.d.Eligibility.Check(ctx, p.Party, ActionPayout, p.Amount); err != nil {
 		if errors.Is(err, ErrNotEligible) {
 			return s.release(ctx, p.ID)
 		}

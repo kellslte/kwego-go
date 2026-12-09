@@ -34,7 +34,7 @@ func (s bens) Get(context.Context, id.ID) (app.Beneficiary, error) { return s.b,
 
 type allow struct{}
 
-func (allow) Check(context.Context, id.ID, string) error { return nil }
+func (allow) Check(context.Context, id.ID, string, money.Money) error { return nil }
 
 // The whole path, with every real piece except the outside world: config from the
 // environment, the real Postgres database and ledger, the real HTTP provider client

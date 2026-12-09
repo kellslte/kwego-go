@@ -14,6 +14,7 @@ import (
 	"github.com/kwegofx/kwegofx/internal/identity/domain"
 	"github.com/kwegofx/kwegofx/internal/platform/clock"
 	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/ratelimit"
 )
 
 var ctx = context.Background()
@@ -30,9 +31,11 @@ type env struct {
 	clk   *clock.Fixed
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return newEnvWith(t, allowAll{}) }
+
+func newEnvWith(t *testing.T, lim app.Limiter) *env {
 	e := &env{t: t, store: newMemStore(), hash: &plainHasher{}, out: &outbox{}, sec: &seqSecrets{}, clk: clock.NewFixed(time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC))}
-	svc, err := app.NewService(app.Deps{Store: e.store, Hasher: e.hash, Secrets: e.sec, Notifier: e.out, Clock: e.clk,
+	svc, err := app.NewService(app.Deps{Store: e.store, Hasher: e.hash, Limiter: lim, Secrets: e.sec, Notifier: e.out, Clock: e.clk,
 		IDs: id.V7{}, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
@@ -568,3 +571,135 @@ func mustSuspended(e *env, i id.ID) domain.Party {
 	s, _ := mustParty(e, i).Suspend()
 	return s
 }
+
+// A stolen refresh token is caught however many times the legitimate client has rotated since.
+func TestReuseOfAnyEarlierRefreshTokenRevokesTheSession(t *testing.T) {
+	e := newEnv(t)
+	e.active("ada@example.com")
+	first := e.login("ada@example.com")
+	cur := first
+	for i := 0; i < 3; i++ {
+		e.clk.Advance(time.Minute)
+		next, err := e.svc.Refresh(ctx, cur.Refresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur = next
+	}
+	if _, err := e.svc.Refresh(ctx, first.Refresh); !errors.Is(err, app.ErrSessionInvalid) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := e.svc.Authenticate(ctx, cur.Access); !errors.Is(err, app.ErrSessionInvalid) {
+		t.Fatalf("a token spent three rotations ago must still revoke the whole session: %v", err)
+	}
+}
+
+func TestPasswordResetIsTheWayBackIntoALockedAccount(t *testing.T) {
+	e := newEnv(t)
+	e.active("ada@example.com")
+	old := e.login("ada@example.com")
+	for i := 0; i < domain.MaxFailedAttempts; i++ { // an attacker keeps the account locked
+		_, _ = e.svc.Login(ctx, "ada@example.com", "wrong password here", "d")
+	}
+	if _, err := e.svc.Login(ctx, "ada@example.com", pw, "d"); !errors.Is(err, app.ErrInvalidCredentials) {
+		t.Fatalf("locked: %v", err)
+	}
+	e.clk.Advance(domain.ResendEvery + time.Second)
+	if err := e.svc.RequestPasswordReset(ctx, "ada@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	last := e.out.codes[len(e.out.codes)-1]
+	if last.Purpose != domain.PurposeReset || last.To != "ada@example.com" {
+		t.Fatalf("%+v", last)
+	}
+	if err := e.svc.ResetPassword(ctx, "ada@example.com", "000000", "a brand new passphrase"); !errors.Is(err, app.ErrVerificationFailed) {
+		t.Fatalf("%v", err)
+	}
+	if err := e.svc.ResetPassword(ctx, "ada@example.com", "123456", "short"); !errors.Is(err, domain.ErrWeakPassword) {
+		t.Fatalf("%v", err)
+	}
+	if err := e.svc.ResetPassword(ctx, "ada@example.com", "123456", "a brand new passphrase"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Authenticate(ctx, old.Access); !errors.Is(err, app.ErrSessionInvalid) {
+		t.Fatalf("a reset signs every session out: %v", err)
+	}
+	if _, err := e.svc.Login(ctx, "ada@example.com", pw, "d"); !errors.Is(err, app.ErrInvalidCredentials) {
+		t.Fatalf("the old password is gone: %v", err)
+	}
+	if _, err := e.svc.Login(ctx, "ada@example.com", "a brand new passphrase", "d"); err != nil {
+		t.Fatalf("the reset must clear the lockout: %v", err)
+	}
+	if err := e.svc.ResetPassword(ctx, "ada@example.com", "123456", "another passphrase!"); !errors.Is(err, app.ErrVerificationFailed) {
+		t.Fatalf("a reset code is single use: %v", err)
+	}
+}
+
+func TestPasswordResetDoesNotRevealWhichAddressesExist(t *testing.T) {
+	e := newEnv(t)
+	e.active("ada@example.com")
+	_ = e.svc.Register(ctx, "pending@example.com")
+	n := len(e.out.codes)
+	for _, addr := range []string{"nobody@example.com", "pending@example.com"} {
+		if err := e.svc.RequestPasswordReset(ctx, addr); err != nil {
+			t.Fatalf("%s: %v", addr, err)
+		}
+	}
+	if len(e.out.codes) != n {
+		t.Fatal("no reset code for an unknown or unverified address")
+	}
+	for _, addr := range []string{"nobody@example.com", "pending@example.com"} {
+		before := e.hash.verifies.Load()
+		if err := e.svc.ResetPassword(ctx, addr, "123456", "a brand new passphrase"); !errors.Is(err, app.ErrVerificationFailed) {
+			t.Fatalf("%s: %v", addr, err)
+		}
+		if e.hash.verifies.Load()-before != 1 {
+			t.Fatalf("%s: every failure costs one hash", addr)
+		}
+	}
+}
+
+func TestRequestLimitsApplyBySourceAndTargetWithoutRevealingAccounts(t *testing.T) {
+	clk := e0Clock()
+	e := newEnvWith(t, ratelimit.New(clk))
+	src := func(ip string) context.Context { return ratelimit.WithSource(ctx, ip) }
+	// Per target: five registrations an hour for one address, from many sources.
+	for i := 0; i < 5; i++ {
+		if err := e.svc.Register(src("10.0.0."+string(rune('1'+i))), "ada@example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.svc.Register(src("10.0.0.9"), "ada@example.com"); !errors.Is(err, app.ErrRateLimited) {
+		t.Fatalf("%v", err)
+	}
+	// Per source: one address cannot probe many accounts.
+	var limited error
+	for i := 0; i < 15 && limited == nil; i++ {
+		limited = e.svc.RequestPasswordReset(src("198.51.100.7"), "user"+string(rune('a'+i))+"@example.com")
+	}
+	if !errors.Is(limited, app.ErrRateLimited) {
+		t.Fatalf("a single source must be limited: %v", limited)
+	}
+	// A limited source can still be a different person: another source is unaffected.
+	if err := e.svc.RequestPasswordReset(src("198.51.100.8"), "usera@example.com"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWrongCodesAreLimitedPerAddress(t *testing.T) {
+	clk := e0Clock()
+	e := newEnvWith(t, ratelimit.New(clk))
+	_ = e.svc.Register(ctx, "ada@example.com")
+	hit := false
+	for i := 0; i < 40; i++ {
+		if err := e.svc.VerifyEmail(ratelimit.WithSource(ctx, "src"+string(rune('A'+i%26))+string(rune('a'+i/26))), "ada@example.com", "000000", pw); errors.Is(err, app.ErrRateLimited) {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		t.Fatal("guessing codes for one address from many sources must hit the per-address limit")
+	}
+}
+
+func e0Clock() *clock.Fixed { return clock.NewFixed(time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)) }

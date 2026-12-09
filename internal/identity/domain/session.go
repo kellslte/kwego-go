@@ -12,6 +12,9 @@ import (
 const (
 	AccessTTL  = 15 * time.Minute
 	RefreshTTL = 30 * 24 * time.Hour
+	// MaxSessionLifetime is the absolute age of a session whatever the activity: rotation slides the
+	// refresh expiry forward but never past this, so a stolen session cannot live forever.
+	MaxSessionLifetime = 90 * 24 * time.Hour
 )
 
 var (
@@ -19,21 +22,19 @@ var (
 	ErrRefreshReused  = errors.New("identity: refresh token was already used; the session is revoked")
 )
 
-// Session is one sign-in on one device. Access and refresh tokens are opaque; only
-// their hashes are stored. The refresh token rotates on every use: the hash of the
-// previous one is kept so presenting it again is recognised as reuse.
+// Session is one sign-in on one device. Access and refresh tokens are opaque; only their hashes
+// are stored. The refresh token rotates on every use; the store remembers every spent one.
 type Session struct {
-	ID              id.ID
-	Party           id.ID
-	AccessHash      []byte
-	AccessExpires   time.Time
-	RefreshHash     []byte
-	PrevRefreshHash []byte // the token this one replaced; nil until the first rotation
-	RefreshExpires  time.Time
-	DeviceLabel     string
-	CreatedAt       time.Time
-	RevokedAt       *time.Time
-	Version         int64
+	ID             id.ID
+	Party          id.ID
+	AccessHash     []byte
+	AccessExpires  time.Time
+	RefreshHash    []byte
+	RefreshExpires time.Time
+	DeviceLabel    string
+	CreatedAt      time.Time
+	RevokedAt      *time.Time
+	Version        int64
 }
 
 // CleanDevice trims a client-supplied device label, drops control characters and caps it at 100 runes.
@@ -52,9 +53,8 @@ func CleanDevice(s string) string {
 }
 
 func NewSession(sid, party id.ID, access, refresh []byte, device string, now time.Time) Session {
-	device = CleanDevice(device)
 	return Session{ID: sid, Party: party, AccessHash: access, AccessExpires: now.Add(AccessTTL),
-		RefreshHash: refresh, RefreshExpires: now.Add(RefreshTTL), DeviceLabel: device, CreatedAt: now}
+		RefreshHash: refresh, RefreshExpires: now.Add(RefreshTTL), DeviceLabel: CleanDevice(device), CreatedAt: now}
 }
 
 func (s Session) Revoked() bool { return s.RevokedAt != nil }
@@ -62,17 +62,21 @@ func (s Session) Revoked() bool { return s.RevokedAt != nil }
 // AccessValid says whether the access token may be used now.
 func (s Session) AccessValid(now time.Time) bool { return !s.Revoked() && now.Before(s.AccessExpires) }
 
-// Rotate issues new tokens in place of the old pair. The caller has already matched the
-// presented refresh token against RefreshHash (a match against PrevRefreshHash is reuse,
-// handled by Revoke). Expiry is absolute: rotation does not extend the refresh lifetime
-// beyond a fresh RefreshTTL from now, so an idle session still ends.
+// Rotate issues new tokens in place of the old pair. The caller has already matched the presented
+// refresh token against RefreshHash. The expiry slides forward by RefreshTTL but never beyond
+// CreatedAt+MaxSessionLifetime. The replaced token is remembered by the store (the spent set), so
+// presenting it again, now or after further rotations, is recognised as reuse.
 func (s Session) Rotate(access, refresh []byte, now time.Time) (Session, error) {
-	if s.Revoked() || !now.Before(s.RefreshExpires) {
+	hardStop := s.CreatedAt.Add(MaxSessionLifetime)
+	if s.Revoked() || !now.Before(s.RefreshExpires) || !now.Before(hardStop) {
 		return Session{}, ErrSessionInvalid
 	}
-	s.PrevRefreshHash, s.RefreshHash = s.RefreshHash, refresh
+	s.RefreshHash = refresh
 	s.AccessHash, s.AccessExpires = access, now.Add(AccessTTL)
 	s.RefreshExpires = now.Add(RefreshTTL)
+	if s.RefreshExpires.After(hardStop) {
+		s.RefreshExpires = hardStop
+	}
 	return s, nil
 }
 

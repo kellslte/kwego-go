@@ -22,13 +22,23 @@ var (
 	ErrPhoneNotSet        = errors.New("identity: no phone number to verify")
 	ErrPhoneTaken         = errors.New("identity: phone number belongs to another account") // store-level; the service hides it
 	ErrThrottled          = errors.New("identity: a code was sent a moment ago; wait before asking again")
+	ErrRateLimited        = errors.New("identity: too many requests; try again later")
+	ErrBusy               = errors.New("identity: the service is busy; try again")
 )
 
 // PasswordHasher is Argon2id in production. Verify also says whether the stored hash
 // uses weaker parameters than current policy, so it can be upgraded on a good login.
+//
+// Both take a context: hashing is memory-hard and bounded in concurrency, so a caller that gives
+// up (client gone, deadline) must not wait for a slot. The error is ErrBusy in that case.
 type PasswordHasher interface {
-	Hash(password string) (string, error)
-	Verify(password, hash string) (ok, needsRehash bool)
+	Hash(ctx context.Context, password string) (string, error)
+	Verify(ctx context.Context, password, hash string) (ok, needsRehash bool, err error)
+}
+
+// Limiter counts uses of a key. Allow reports whether this use is within limit per period.
+type Limiter interface {
+	Allow(ctx context.Context, key string, limit int, period time.Duration) bool
 }
 
 // Secrets makes unguessable values. Token is URL-safe and at least 256 bits; Code is six digits.

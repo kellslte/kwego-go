@@ -21,11 +21,12 @@ type memStore struct {
 	creds    map[id.ID]domain.Credential
 	chals    map[[2]string]domain.Challenge
 	sessions map[id.ID]domain.Session
+	spent    map[string]id.ID // every refresh hash a session has used, by session
 }
 
 func newMemStore() *memStore {
 	return &memStore{parties: map[id.ID]domain.Party{}, byEmail: map[string]id.ID{}, creds: map[id.ID]domain.Credential{},
-		chals: map[[2]string]domain.Challenge{}, sessions: map[id.ID]domain.Session{}}
+		chals: map[[2]string]domain.Challenge{}, sessions: map[id.ID]domain.Session{}, spent: map[string]id.ID{}}
 }
 
 func ck(p id.ID, pu domain.Purpose) [2]string { return [2]string{p.String(), string(pu)} }
@@ -185,9 +186,9 @@ func (m *memStore) SessionByRefresh(_ context.Context, h []byte) (domain.Session
 		if bytes.Equal(s.RefreshHash, h) {
 			return s, false, nil
 		}
-		if s.PrevRefreshHash != nil && bytes.Equal(s.PrevRefreshHash, h) {
-			return s, true, nil
-		}
+	}
+	if sid, ok := m.spent[string(h)]; ok {
+		return m.sessions[sid], true, nil
 	}
 	return domain.Session{}, false, app.ErrNotFound
 }
@@ -196,6 +197,9 @@ func (m *memStore) SaveSession(_ context.Context, b, a domain.Session) error {
 	defer m.mu.Unlock()
 	if m.sessions[b.ID].Version != b.Version {
 		return app.ErrConcurrentUpdate
+	}
+	if !bytes.Equal(b.RefreshHash, a.RefreshHash) {
+		m.spent[string(b.RefreshHash)] = b.ID
 	}
 	a.Version = b.Version + 1
 	m.sessions[b.ID] = a
@@ -220,14 +224,21 @@ type plainHasher struct {
 	gate     func(password string) // test hook: runs inside Verify, may block
 }
 
-func (h *plainHasher) Hash(p string) (string, error) { return "$argon2id$test$" + p, nil }
-func (h *plainHasher) Verify(p, hash string) (bool, bool) {
+func (h *plainHasher) Hash(_ context.Context, p string) (string, error) {
+	return "$argon2id$test$" + p, nil
+}
+func (h *plainHasher) Verify(_ context.Context, p, hash string) (bool, bool, error) {
 	h.verifies.Add(1)
 	if h.gate != nil {
 		h.gate(p)
 	}
-	return hash == "$argon2id$test$"+p, false
+	return hash == "$argon2id$test$"+p, false, nil
 }
+
+// allowAll is a limiter that never limits; limiter tests use the real one.
+type allowAll struct{}
+
+func (allowAll) Allow(context.Context, string, int, time.Duration) bool { return true }
 
 // seqSecrets returns predictable tokens and codes so tests can read what was "sent".
 type seqSecrets struct {

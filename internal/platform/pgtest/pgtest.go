@@ -69,3 +69,8 @@ func New(t *testing.T) *pgxpool.Pool {
 	t.Cleanup(pool.Close)
 	return pool
 }
+
+// ExecFunc wraps a pool's Exec for tests of packages that may not import the driver themselves.
+func ExecFunc(pool *pgxpool.Pool) func(sql string, args ...any) error {
+	return func(q string, a ...any) error { _, err := pool.Exec(context.Background(), q, a...); return err }
+}

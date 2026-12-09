@@ -52,7 +52,7 @@ func (o oneBeneficiary) Get(context.Context, id.ID) (app.Beneficiary, error) { r
 
 type allow struct{}
 
-func (allow) Check(context.Context, id.ID, string) error { return nil }
+func (allow) Check(context.Context, id.ID, string, money.Money) error { return nil }
 
 type env struct {
 	t      *testing.T

@@ -52,7 +52,8 @@ const ActionPayout = "payout"
 // definitive refusal. Any other error means "could not decide": the caller
 // fails closed (no new payout) but never cancels one already reserved.
 type Eligibility interface {
-	Check(ctx context.Context, party id.ID, action string) error
+	// Check decides whether party may perform action for this amount now (limits need it).
+	Check(ctx context.Context, party id.ID, action string, amount money.Money) error
 }
 
 // Quote is a server-priced, time-limited offer. The provider receives Amount;

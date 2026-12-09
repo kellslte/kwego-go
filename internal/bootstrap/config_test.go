@@ -1,6 +1,8 @@
 package bootstrap_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +109,28 @@ func TestPayoutCurrenciesAreParsedAndRequiredWithAProvider(t *testing.T) {
 	for _, bad := range []string{"-", "GBP", "GBP:x", "GB:2", "GBP:999"} {
 		if _, err := bootstrap.LoadConfig(env(with(map[string]string{"KWEGO_PAYOUT_CURRENCIES": bad}))); err == nil {
 			t.Errorf("%q must be refused", bad)
+		}
+	}
+}
+
+func TestEncryptionKeysAreValidatedAndNeverEchoed(t *testing.T) {
+	k := func(b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
+	ok := with(map[string]string{"KWEGO_ENCRYPTION_KEYS": "k1:" + k(1) + ",k2:" + k(2), "KWEGO_ENCRYPTION_KEY_CURRENT": "k2"})
+	c, err := bootstrap.LoadConfig(env(ok))
+	if err != nil || len(c.EncryptionKeys) != 2 || c.CurrentKey != "k2" {
+		t.Fatalf("%v", err)
+	}
+	for name, over := range map[string]map[string]string{
+		"duplicate id":    {"KWEGO_ENCRYPTION_KEYS": "k1:" + k(1) + ",k1:" + k(2), "KWEGO_ENCRYPTION_KEY_CURRENT": "k1"},
+		"short key":       {"KWEGO_ENCRYPTION_KEYS": "k1:" + base64.StdEncoding.EncodeToString([]byte("short")), "KWEGO_ENCRYPTION_KEY_CURRENT": "k1"},
+		"unknown current": {"KWEGO_ENCRYPTION_KEYS": "k1:" + k(1), "KWEGO_ENCRYPTION_KEY_CURRENT": "k9"},
+		"not base64":      {"KWEGO_ENCRYPTION_KEYS": "k1:!!!", "KWEGO_ENCRYPTION_KEY_CURRENT": "k1"},
+	} {
+		_, err := bootstrap.LoadConfig(env(with(over)))
+		if err == nil {
+			t.Errorf("%s accepted", name)
+		} else if strings.Contains(err.Error(), k(1)) || strings.Contains(err.Error(), "!!!") {
+			t.Errorf("%s: error echoes key material", name)
 		}
 	}
 }

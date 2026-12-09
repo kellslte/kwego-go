@@ -62,17 +62,23 @@ export KWEGO_PROVIDER_REFERENCE_WEBHOOK_SECRETS=local-only-secret-0123456789
 go run ./cmd/worker
 ```
 
-`go run ./cmd/api` serves `/healthz`, `/readyz` and `POST /webhooks/payouts/{provider}`. The best end-to-end example is `internal/bootstrap/e2e_test.go`: real Postgres, real ledger, HTTP provider against the sandbox, a signed webhook and the audit job. Read it once.
+`go run ./cmd/api` serves `/healthz`, `/readyz` and `POST /webhooks/payouts/{provider}`. The best end-to-end example is `internal/bootstrap/e2e_test.go`: real Postgres, real ledger, HTTP provider against the sandbox, a signed webhook and the audit job. Read it once. `internal/bootstrap/core_test.go` shows the identity-side contexts gating a payout: staff with a second factor, four-eyes control changes, KYC and the eligibility chain.
 
 Sandbox misbehaviours are driven by the destination account number: `REJECT*`, `SERVER5XX`, `SLOW`, `GARBAGE`, `NOREF`, `REDIRECT`, `HUGE`. Use them to prove your dialect fails safe.
 
 ## The map
 
 ```
-cmd/            api · worker · migrate · sandbox          (thin: wiring only)
+cmd/            api · worker · migrate · sandbox · provision · staffadmin   (thin: wiring only)
 internal/
   bootstrap/    composition root: env config, provider catalog, port wiring
-  platform/     shared kernel: money, clock, problem, metrics, jobs, pgtest
+  platform/     shared kernel: money, clock, problem, metrics, jobs, pgtest, crypto, ratelimit, outbox
+  identity/     parties, credentials (Argon2id), sessions, verification
+  staff/        staff principals: password + TOTP, short sessions, role permissions
+  approval/     generic four-eyes change requests
+  controls/     typed runtime switches and limits, audited, rollback
+  compliance/   KYC cases, sealed personal data, tier and access flag
+  eligibility/  the one policy chain (Action -> checks), audited decisions
   ledger/       double-entry ledger (domain · app · adapters/postgres)
   payout/
     domain/     Payout state machine, Resolution (four-eyes)    pure Go

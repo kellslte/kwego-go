@@ -18,6 +18,7 @@ type Purpose string
 const (
 	PurposeEmail Purpose = "email"
 	PurposePhone Purpose = "phone"
+	PurposeReset Purpose = "reset" // password reset by email code: the out-of-band way back into a locked account
 )
 
 var (

@@ -224,13 +224,27 @@ func Run(t *testing.T, newStore func(t *testing.T) app.Store) {
 		if _, reused, err := s.SessionByRefresh(ctx, h(11)); err != nil || !reused {
 			t.Fatalf("the replaced token is reuse: %v %v", err, reused)
 		}
+		// A second rotation: the first token is still recognised as spent (a whole family, not one generation).
+		cur2, _, _ := s.SessionByRefresh(ctx, h(13))
+		next2, _ := cur2.Rotate(h(14), h(15), base.Add(2*time.Minute))
+		if err := s.SaveSession(ctx, cur2, next2); err != nil {
+			t.Fatal(err)
+		}
+		for _, old := range [][]byte{h(11), h(13)} {
+			if _, reused, err := s.SessionByRefresh(ctx, old); err != nil || !reused {
+				t.Fatalf("every spent token is reuse: %v %v", err, reused)
+			}
+		}
+		if _, reused, err := s.SessionByRefresh(ctx, h(15)); err != nil || reused {
+			t.Fatalf("%v %v", err, reused)
+		}
 		if _, err := s.SessionByAccess(ctx, h(10)); !errors.Is(err, app.ErrNotFound) {
 			t.Fatalf("the replaced access token must not resolve: %v", err)
 		}
 		if err := s.RevokeSessions(ctx, p.ID, base.Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		live, _ := s.SessionByAccess(ctx, h(12))
+		live, _ := s.SessionByAccess(ctx, h(14))
 		if !live.Revoked() {
 			t.Fatal("RevokeSessions must revoke every live session")
 		}

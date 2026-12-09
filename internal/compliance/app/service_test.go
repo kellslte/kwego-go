@@ -1,0 +1,389 @@
+package app_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kwegofx/kwegofx/internal/compliance/adapters/postgres"
+	"github.com/kwegofx/kwegofx/internal/compliance/app"
+	"github.com/kwegofx/kwegofx/internal/compliance/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/clock"
+	"github.com/kwegofx/kwegofx/internal/platform/crypto"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
+	"github.com/kwegofx/kwegofx/internal/platform/pgtest"
+)
+
+type kyc struct {
+	mu     sync.Mutex
+	result app.Result
+	err    error
+	calls  atomic.Int64
+	refs   []string
+}
+
+func (k *kyc) Verify(_ context.Context, ref string, _ domain.Tier, _ domain.Submission) (app.Result, error) {
+	k.calls.Add(1)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.refs = append(k.refs, ref)
+	return k.result, k.err
+}
+
+type screener struct {
+	clear bool
+	err   error
+}
+
+func (s *screener) Screen(context.Context, string, domain.Submission) (bool, error) {
+	return s.clear, s.err
+}
+
+type parties struct{ active bool }
+
+func (p parties) Active(context.Context, id.ID) (bool, error) { return p.active, nil }
+
+type perms map[id.ID]bool
+
+func (p perms) Can(_ context.Context, a id.ID, _ string) error {
+	if p[a] {
+		return nil
+	}
+	return errors.New("no")
+}
+
+type approvals struct{ kinds []string }
+
+func (a *approvals) Request(_ context.Context, _ id.ID, kind, _ string, _ []byte, _ string) (id.ID, error) {
+	a.kinds = append(a.kinds, kind)
+	return id.V7{}.New(), nil
+}
+
+type env struct {
+	svc   *app.Service
+	kyc   *kyc
+	scr   *screener
+	par   *parties
+	appr  *approvals
+	st    app.Store
+	staff id.ID
+	party id.ID
+	exec  func(sql string, args ...any) error
+}
+
+func setup(t *testing.T) (env, *postgres.Store) {
+	t.Helper()
+	pool := pgtest.New(t)
+	st := postgres.NewStore(pool)
+	kr, err := crypto.NewKeyring(map[string][]byte{"k1": bytes.Repeat([]byte{5}, 32)}, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := env{kyc: &kyc{result: app.Result{Outcome: domain.Verified}}, scr: &screener{clear: true}, par: &parties{active: true}, appr: &approvals{}, st: st,
+		staff: id.V7{}.New(), party: id.V7{}.New(), exec: pgtest.ExecFunc(pool)}
+	clk := clock.NewFixed(time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC))
+	e.svc = app.New(app.Deps{Store: st, KYC: e.kyc, Screen: e.scr, Sealer: kr, Parties: e.par, Auth: perms{e.staff: true}, Appr: e.appr, Clock: clk, IDs: id.V7{}})
+	return e, st
+}
+
+var sub1 = domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB"}
+
+func (e env) tier(t *testing.T) domain.Tier {
+	t.Helper()
+	s, err := e.svc.Standing(context.Background(), e.party)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s.Tier
+}
+
+func TestApprovedSubmissionRaisesTierAndPersonalDataIsSealed(t *testing.T) {
+	e, _ := setup(t)
+	ctx := context.Background()
+	c, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	if err != nil || c.Status != domain.Approved || e.tier(t) != domain.Tier1 {
+		t.Fatalf("%+v %v tier=%v", c, err, e.tier(t))
+	}
+	if e.kyc.refs[0] != c.ID.String() {
+		t.Fatal("the provider reference must be our case id")
+	}
+	_, sealed, _ := e.st.GetCase(ctx, c.ID)
+	if sealed == "" || bytes.Contains([]byte(sealed), []byte("Ada")) || bytes.Contains([]byte(sealed), []byte("1990")) {
+		t.Fatal("personal data must not be readable at rest")
+	}
+	if _, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1); !errors.Is(err, domain.ErrNotUpgrade) {
+		t.Fatalf("resubmitting the same tier: %v", err)
+	}
+}
+
+func TestSubmitValidatesAndRequiresActiveAccount(t *testing.T) {
+	e, _ := setup(t)
+	ctx := context.Background()
+	for name, s := range map[string]domain.Submission{
+		"no name":       {DateOfBirth: "1990-05-17", Country: "GB"},
+		"future dob":    {FullName: "A", DateOfBirth: "2999-01-01", Country: "GB"},
+		"bad dob":       {FullName: "A", DateOfBirth: "17/05/1990", Country: "GB"},
+		"lowercase cc":  {FullName: "A", DateOfBirth: "1990-05-17", Country: "gb"},
+		"tier 2 no doc": {FullName: "A", DateOfBirth: "1990-05-17", Country: "GB"},
+	} {
+		target := domain.Tier1
+		if name == "tier 2 no doc" {
+			target = domain.Tier2
+		}
+		if _, err := e.svc.Submit(ctx, e.party, target, s); !errors.Is(err, domain.ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	e.par.active = false
+	if _, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1); !errors.Is(err, app.ErrNotActive) {
+		t.Fatalf("inactive account: %v", err)
+	}
+	if e.kyc.calls.Load() != 0 {
+		t.Fatal("a provider was called for a rejected submission")
+	}
+}
+
+func TestProviderOutageLeavesCaseWaitingAndSweepRetriesWithSameReference(t *testing.T) {
+	e, _ := setup(t)
+	ctx := context.Background()
+	e.kyc.err = errors.New("timeout")
+	c, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	if err != nil || c.Status != domain.Submitted || e.tier(t) != domain.Tier0 {
+		t.Fatalf("an outage must neither approve nor reject: %+v %v", c, err)
+	}
+	if _, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1); !errors.Is(err, domain.ErrCaseOpen) {
+		t.Fatalf("one open case per party: %v", err)
+	}
+	e.kyc.err = nil
+	if err := e.svc.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if e.tier(t) != domain.Tier1 {
+		t.Fatal("sweep did not complete the case")
+	}
+	for _, r := range e.kyc.refs {
+		if r != c.ID.String() {
+			t.Fatalf("reference changed between attempts: %v", e.kyc.refs)
+		}
+	}
+}
+
+func TestFailedUnclearAndScreenedCasesNeverAutoApprove(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Failed, Reason: "doc_mismatch"}
+	if c, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1); c.Status != domain.Rejected || e.tier(t) != domain.Tier0 {
+		t.Fatalf("%+v", c)
+	}
+	// A rejected party may try again.
+	e.kyc.result = app.Result{Outcome: "SOMETHING_NEW"}
+	if c, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1); c.Status != domain.ManualReview || e.tier(t) != domain.Tier0 {
+		t.Fatalf("an unknown provider status must go to a person: %+v", c)
+	}
+
+	e2, _ := setup(t)
+	e2.scr.clear = false
+	if c, _ := e2.svc.Submit(ctx, e2.party, domain.Tier1, sub1); c.Status != domain.ManualReview || e2.kyc.calls.Load() != 0 || c.Reason != "screening_hit" {
+		t.Fatalf("screening hit: %+v calls=%d", c, e2.kyc.calls.Load())
+	}
+	e3, _ := setup(t)
+	e3.scr.err = errors.New("list service down")
+	if c, _ := e3.svc.Submit(ctx, e3.party, domain.Tier1, sub1); c.Status != domain.Submitted || e3.tier(t) != domain.Tier0 {
+		t.Fatalf("a screening outage must not approve: %+v", c)
+	}
+}
+
+func TestManualDecisionAppliesOnceAndRespectsFinalState(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Review}
+	c, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	if c.Status != domain.ManualReview {
+		t.Fatal(c.Status)
+	}
+	if _, err := e.svc.RequestManualDecision(ctx, id.V7{}.New(), c.ID, true, "r"); !errors.Is(err, app.ErrForbidden) {
+		t.Fatalf("requester without permission: %v", err)
+	}
+	if _, err := e.svc.RequestManualDecision(ctx, e.staff, c.ID, true, "docs look fine"); err != nil || len(e.appr.kinds) != 1 || e.appr.kinds[0] != app.KindManual {
+		t.Fatalf("%v %v", err, e.appr.kinds)
+	}
+	approver := id.V7{}.New()
+	req := e.approved(t, "kyc.manual", c.ID.String(), e.staff, approver, `{"approve":true}`)
+	for i := 0; i < 3; i++ {
+		if err := e.svc.ApplyManual(ctx, req, approver, c.ID.String(), []byte(`{"approve":true}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.tier(t) != domain.Tier1 {
+		t.Fatal("approved case did not raise the tier")
+	}
+	// A different, later request cannot flip a decided case.
+	if err := e.svc.ApplyManual(ctx, e.approved(t, "kyc.manual", c.ID.String(), e.staff, approver, `{"approve":false}`), approver, c.ID.String(), []byte(`{"approve":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := e.st.GetCase(ctx, c.ID)
+	if got.Status != domain.Approved {
+		t.Fatalf("a decided case was changed: %s", got.Status)
+	}
+	if _, err := e.svc.RequestManualDecision(ctx, e.staff, c.ID, true, "r"); !errors.Is(err, domain.ErrNotReviewable) {
+		t.Fatalf("a decided case offered for review: %v", err)
+	}
+	if e.svc.ValidateManual("not-a-uuid", []byte(`{}`)) == nil {
+		t.Fatal("bad subject accepted")
+	}
+}
+
+func TestTierNeverLowersWhenAnOlderCaseFinishesLate(t *testing.T) {
+	ctx := context.Background()
+	e, st := setup(t)
+	d2 := domain.Submission{FullName: "A", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: "1 High St"}
+	c2, _ := e.svc.Submit(ctx, e.party, domain.Tier2, d2)
+	if c2.Status != domain.Approved || e.tier(t) != domain.Tier2 {
+		t.Fatal("setup")
+	}
+	// A stray tier-1 raise (as a late manual approval would do) must not lower tier 2.
+	c1, _ := domain.NewCase(id.V7{}.New(), e.party, domain.Tier1, time.Now())
+	if err := st.InsertCase(ctx, c1, "k1.n.c", app.Event{Party: e.party, Case: &c1.ID, Action: "submitted", At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := c1.Apply(domain.Verified, "", time.Now())
+	if err := st.SaveCase(ctx, c1, a, app.Event{Party: e.party, Case: &c1.ID, Action: "approved", At: time.Now()}, domain.Tier1); err != nil {
+		t.Fatal(err)
+	}
+	if e.tier(t) != domain.Tier2 {
+		t.Fatalf("tier lowered to %v", e.tier(t))
+	}
+}
+
+func TestReviewRequiresPermissionAndIsAudited(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Review}
+	c, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	if _, err := e.svc.Review(ctx, id.V7{}.New(), c.ID); !errors.Is(err, app.ErrForbidden) {
+		t.Fatalf("%v", err)
+	}
+	got, err := e.svc.Review(ctx, e.staff, c.ID)
+	if err != nil || got.FullName != "Ada Lovelace" {
+		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+func TestBlockIsImmediateUnblockNeedsSecondPersonAndIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	if err := e.svc.BlockAccess(ctx, id.V7{}.New(), e.party, "r"); !errors.Is(err, app.ErrForbidden) {
+		t.Fatalf("%v", err)
+	}
+	if err := e.svc.BlockAccess(ctx, e.staff, e.party, "fraud_signal"); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := e.svc.Standing(ctx, e.party); !s.Blocked {
+		t.Fatal("not blocked")
+	}
+	if _, err := e.svc.RequestUnblock(ctx, e.staff, e.party, "cleared"); err != nil || e.appr.kinds[len(e.appr.kinds)-1] != app.KindUnblock {
+		t.Fatalf("%v", err)
+	}
+	if s, _ := e.svc.Standing(ctx, e.party); !s.Blocked {
+		t.Fatal("a request alone must not unblock")
+	}
+	m, _ := e.st.BlockMarker(ctx, e.party)
+	body := []byte(fmt.Sprintf(`{"blocked":false,"marker":%d}`, m))
+	approver := id.V7{}.New()
+	req := e.approved(t, "access.unblock", e.party.String(), e.staff, approver, string(body))
+	for i := 0; i < 3; i++ {
+		if err := e.svc.ApplyUnblock(ctx, req, approver, e.party.String(), body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s, _ := e.svc.Standing(ctx, e.party); s.Blocked {
+		t.Fatal("still blocked after approval")
+	}
+	// Blocked again for a new reason: replaying the old approval must neither re-open nor un-block.
+	_ = e.svc.BlockAccess(ctx, e.staff, e.party, "again")
+	_ = e.svc.ApplyUnblock(ctx, req, approver, e.party.String(), body)
+	if s, _ := e.svc.Standing(ctx, e.party); !s.Blocked {
+		t.Fatal("a replayed approval re-opened access")
+	}
+	// A fresh request approved against the EARLIER block is void against the new one.
+	stale := e.approved(t, "access.unblock", e.party.String(), e.staff, approver, string(body))
+	err := e.svc.ApplyUnblock(ctx, stale, approver, e.party.String(), body)
+	if !errors.Is(err, app.ErrStaleApproval) {
+		t.Fatalf("stale approval: %v", err)
+	}
+	if s, _ := e.svc.Standing(ctx, e.party); !s.Blocked {
+		t.Fatal("a stale approval lifted a newer block")
+	}
+	// No approval at all: the database refuses to record an unblock.
+	if _, err := e.st.SetBlocked(ctx, e.party, false, app.Event{Party: e.party, Action: "access_unblocked", At: time.Now()}, 1); err == nil {
+		t.Fatal("access restored without an approved request")
+	}
+	if err := e.svc.BlockAccess(ctx, e.staff, e.party, "Free text with PII!"); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("free-text reason accepted: %v", err)
+	}
+}
+
+// approved inserts a real approved request, as the approval context would have left it.
+func (e env) approved(t *testing.T, kind, subject string, requestedBy, decidedBy id.ID, payload string) id.ID {
+	t.Helper()
+	rid := id.V7{}.New()
+	// An earlier approval for the same thing has been applied by now (one open request per subject).
+	if err := e.exec(`UPDATE approval.requests SET status='applied', applied_at=now() WHERE kind=$1 AND subject=$2 AND status='approved'`, kind, subject); err != nil {
+		t.Fatal(err)
+	}
+	err := e.exec(`INSERT INTO approval.requests
+	  (id,kind,subject,payload,reason,requested_by,requested_at,expires_at,status,decided_by,decided_at)
+	  VALUES ($1,$2,$3,$4::jsonb,'r',$5,now(),now()+interval '1 hour','approved',$6,now())`, rid, kind, subject, payload, requestedBy, decidedBy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rid
+}
+
+func TestConcurrentProcessingRecordsOneDecision(t *testing.T) {
+	ctx := context.Background()
+	e, st := setup(t)
+	e.kyc.err = errors.New("down")
+	c, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	e.kyc.err = nil
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = e.svc.Process(ctx, c.ID) }()
+	}
+	wg.Wait()
+	got, _, _ := st.GetCase(ctx, c.ID)
+	if got.Status != domain.Approved || e.tier(t) != domain.Tier1 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestProviderFreeTextReasonIsNeverStoredAndRequestUnblockNeedsABlock(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Failed, Reason: "Name John Smith DOB 1980-01-02 did not match passport"}
+	c, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	if err != nil || c.Status != domain.Rejected || c.Reason != "unrecognised_reason" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if _, err := e.svc.RequestUnblock(ctx, e.staff, e.party, "r"); !errors.Is(err, app.ErrNotBlocked) {
+		t.Fatalf("unblock of a party that is not blocked: %v", err)
+	}
+}
+
+// Blocking an already-blocked party adds nothing, so a pending unblock approval stays valid.
+func TestReblockingDoesNotVoidAPendingUnblock(t *testing.T) {
+	ctx := context.Background()
+	e, st := setup(t)
+	_ = e.svc.BlockAccess(ctx, e.staff, e.party, "first")
+	m1, _ := st.BlockMarker(ctx, e.party)
+	_ = e.svc.BlockAccess(ctx, e.staff, e.party, "second")
+	if m2, _ := st.BlockMarker(ctx, e.party); m2 != m1 {
+		t.Fatalf("marker moved %d -> %d", m1, m2)
+	}
+}

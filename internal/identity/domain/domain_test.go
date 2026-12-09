@@ -131,7 +131,7 @@ func TestChallengeAttempts(t *testing.T) {
 func TestSessionRotation(t *testing.T) {
 	s := domain.NewSession(id.V7{}.New(), id.V7{}.New(), []byte("a1"), []byte("r1"), "d", now)
 	n, err := s.Rotate([]byte("a2"), []byte("r2"), now.Add(time.Hour))
-	if err != nil || string(n.PrevRefreshHash) != "r1" || string(n.RefreshHash) != "r2" {
+	if err != nil || string(n.RefreshHash) != "r2" || n.RefreshExpires != now.Add(time.Hour+domain.RefreshTTL) {
 		t.Fatalf("%v", err)
 	}
 	if _, err := s.Rotate([]byte("a"), []byte("r"), now.Add(domain.RefreshTTL)); !errors.Is(err, domain.ErrSessionInvalid) {
@@ -142,5 +142,25 @@ func TestSessionRotation(t *testing.T) {
 	}
 	if s.Revoke(now).AccessValid(now) {
 		t.Fatal("revoked access is invalid")
+	}
+}
+
+// Rotation slides the refresh expiry, but a session has an absolute age.
+func TestSessionNeverOutlivesItsMaximumAge(t *testing.T) {
+	s := domain.NewSession(id.V7{}.New(), id.V7{}.New(), []byte("a"), []byte("r"), "d", now)
+	at := now
+	var err error
+	for i := 0; i < 3; i++ { // days 25, 50, 75: each rotation would extend to +30 days
+		at = at.Add(25 * 24 * time.Hour)
+		if s, err = s.Rotate([]byte("a"), []byte("r"), at); err != nil {
+			t.Fatalf("rotation %d: %v", i, err)
+		}
+		if s.RefreshExpires.After(now.Add(domain.MaxSessionLifetime)) {
+			t.Fatalf("rotation %d extended the session past its maximum age: %v", i, s.RefreshExpires)
+		}
+	}
+	at = at.Add(25 * 24 * time.Hour) // day 100, past the 90-day maximum
+	if _, err := s.Rotate([]byte("a"), []byte("r"), at); !errors.Is(err, domain.ErrSessionInvalid) {
+		t.Fatalf("past the maximum age the session is over: %v", err)
 	}
 }
