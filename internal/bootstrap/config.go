@@ -76,6 +76,8 @@ const minSecret = 16
 //	KWEGO_DOJAH_APP_ID, _SECRET_KEY, _MODE (production|sandbox)   Nigerian NIN check
 //	KWEGO_DIDIT_API_KEY, _WORKFLOW_ID, _ENVIRONMENT (production|sandbox), optional _CALLBACK_URL   other countries
 //	KWEGO_SCREENING               empty (fail closed) or provider_embedded (needs Didit; Nigeria uses Dojah AML if configured, else manual)
+//	KWEGO_CLEARJUNCTION_BASE_URL, _API_KEY, _API_PASSWORD, _POSTBACK_URL, KWEGO_FUNDING_IBAN_KEY (all or none), optional _WALLET_UUID, _IBAN_COUNTRY (GB)
+//	KWEGO_FUNDING_PILOT_PARTIES   comma list of party ids that may open a GBP/EUR account
 //	KWEGO_PROVIDERS               comma list of enabled providers, from the catalog
 //	KWEGO_PROVIDER_<NAME>_BASE_URL, _KEY_ID, _SECRET, _WEBHOOK_SECRETS (comma list), _ALLOW_INSECURE
 func LoadConfig(env func(string) string) (Config, error) {
@@ -123,6 +125,9 @@ func LoadConfig(env func(string) string) (Config, error) {
 	}
 	if c.Vendors, err = loadVendors(env); err != nil {
 		return Config{}, err
+	}
+	if c.Vendors.ClearJunction != nil && len(c.EncryptionKeys) == 0 {
+		return Config{}, errors.New("KWEGO_CLEARJUNCTION_* needs KWEGO_ENCRYPTION_KEYS: funding would otherwise be silently off")
 	}
 	for _, spec := range split(env("KWEGO_PAYOUT_CURRENCIES")) {
 		code, exp, ok := strings.Cut(spec, ":")

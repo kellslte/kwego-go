@@ -47,6 +47,8 @@ var (
 	Forbidden         = New("forbidden", http.StatusForbidden, "You are not allowed to do this")
 	NotFound          = New("not_found", http.StatusNotFound, "Resource not found")
 	Conflict          = New("conflict", http.StatusConflict, "The request conflicts with the current state")
+	NotEligible       = New("not_eligible", http.StatusForbidden, "This is not available on your account")
+	AccountRefused    = New("account_refused", http.StatusUnprocessableEntity, "The account could not be opened")
 	IdempotencyNeeded = New("idempotency_key_required", http.StatusBadRequest, "An Idempotency-Key header is required")
 	IdempotencyReused = New("idempotency_key_reused", http.StatusUnprocessableEntity, "The Idempotency-Key was already used with a different request")
 	InsufficientFunds = New("insufficient_funds", http.StatusUnprocessableEntity, "Insufficient funds")

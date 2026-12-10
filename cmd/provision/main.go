@@ -44,6 +44,11 @@ func run(log *slog.Logger) error {
 	if err := p.Provision(ctx); err != nil {
 		return err
 	}
+	if cfg.Vendors.ClearJunction != nil {
+		if err := bootstrap.ProvisionFunding(ctx, pool); err != nil {
+			return err
+		}
+	}
 	log.Info("platform accounts provisioned", "currencies", len(cfg.Currencies), "providers", len(cfg.Providers))
 	return nil
 }

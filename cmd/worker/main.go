@@ -50,6 +50,7 @@ func run(log *slog.Logger) error {
 	clk := clock.System{}
 	var ports bootstrap.Ports
 	var coreJobs []jobs.Job
+	var funding *bootstrap.Funding
 	if len(cfg.EncryptionKeys) > 0 {
 		core, err := bootstrap.BuildCore(ctx, pool, cfg, log, clk, bootstrap.CoreProviders{})
 		if err != nil {
@@ -57,6 +58,10 @@ func run(log *slog.Logger) error {
 		}
 		ports.Eligibility = core.PayoutEligibility()
 		coreJobs = core.Jobs(cfg)
+		if funding, err = bootstrap.BuildFunding(pool, cfg, core, log, clk); err != nil {
+			return err
+		}
+		coreJobs = append(coreJobs, funding.Jobs(cfg)...)
 	} else {
 		log.Warn("KWEGO_ENCRYPTION_KEYS is not set: message relay, approval and KYC sweeps are off, and payouts fail closed")
 	}
@@ -66,6 +71,9 @@ func run(log *slog.Logger) error {
 	}
 	if err := payout.Ready(ctx); err != nil {
 		return err // refuse to run sweeps against a ledger that cannot take returns or fees; run cmd/provision
+	}
+	if err := funding.Ready(ctx); err != nil {
+		return err // a payin must never wait on a missing clearing account; run cmd/provision
 	}
 	reg := metrics.New()
 

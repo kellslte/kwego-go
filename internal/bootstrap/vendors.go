@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strconv"
@@ -10,10 +11,12 @@ import (
 	"github.com/kwegofx/kwegofx/internal/compliance/adapters/kycrouter"
 	"github.com/kwegofx/kwegofx/internal/compliance/adapters/screening"
 	"github.com/kwegofx/kwegofx/internal/compliance/adapters/unwired"
+	"github.com/kwegofx/kwegofx/internal/funding/adapters/clearjunction"
 	"github.com/kwegofx/kwegofx/internal/identity/adapters/mail"
 	"github.com/kwegofx/kwegofx/internal/identity/adapters/notify"
 	"github.com/kwegofx/kwegofx/internal/identity/adapters/sms"
 	"github.com/kwegofx/kwegofx/internal/platform/clock"
+	"github.com/kwegofx/kwegofx/internal/platform/id"
 )
 
 // Vendors are the outside-world services for messages and KYC. A nil entry means "not
@@ -24,6 +27,13 @@ type Vendors struct {
 	Dojah     *dojah.Config
 	Didit     *didit.Config
 	Screening string // "" (fail closed) or "provider_embedded"
+
+	// ClearJunction receives GBP/EUR; nil means funding is off.
+	ClearJunction *clearjunction.Config
+	// FundingIBANKey keys the IBAN lookup index. It must not change once accounts exist.
+	FundingIBANKey []byte
+	// FundingPilot is who may open a receiving account; empty means nobody.
+	FundingPilot []id.ID
 }
 
 // group reads a set of variables that must be given all together or not at all. It returns
@@ -115,6 +125,33 @@ func loadVendors(env func(string) string) (Vendors, error) {
 			return v, fmt.Errorf("KWEGO_DIDIT_*: %w", err)
 		}
 		v.Didit = &cfg
+	}
+
+	if g, err := group(env, []string{"KWEGO_CLEARJUNCTION_BASE_URL", "KWEGO_CLEARJUNCTION_API_KEY", "KWEGO_CLEARJUNCTION_API_PASSWORD",
+		"KWEGO_CLEARJUNCTION_POSTBACK_URL", "KWEGO_FUNDING_IBAN_KEY"},
+		"KWEGO_CLEARJUNCTION_WALLET_UUID", "KWEGO_CLEARJUNCTION_IBAN_COUNTRY", "KWEGO_CLEARJUNCTION_ALLOW_INSECURE"); err != nil {
+		return v, err
+	} else if g != nil {
+		cfg := clearjunction.Config{BaseURL: g["KWEGO_CLEARJUNCTION_BASE_URL"], APIKey: g["KWEGO_CLEARJUNCTION_API_KEY"],
+			APIPassword: g["KWEGO_CLEARJUNCTION_API_PASSWORD"], WalletUUID: g["KWEGO_CLEARJUNCTION_WALLET_UUID"],
+			IBANCountry: g["KWEGO_CLEARJUNCTION_IBAN_COUNTRY"], PostbackURL: g["KWEGO_CLEARJUNCTION_POSTBACK_URL"],
+			AllowInsecure: g["KWEGO_CLEARJUNCTION_ALLOW_INSECURE"] == "true"}
+		if _, err := clearjunction.New(cfg, clock.System{}); err != nil {
+			return v, fmt.Errorf("KWEGO_CLEARJUNCTION_*: %w", err)
+		}
+		v.ClearJunction = &cfg
+		key, err := base64.StdEncoding.DecodeString(g["KWEGO_FUNDING_IBAN_KEY"])
+		if err != nil || len(key) != 32 {
+			return v, errors.New("KWEGO_FUNDING_IBAN_KEY must be 32 bytes in base64")
+		}
+		v.FundingIBANKey = key
+	}
+	for _, raw := range split(env("KWEGO_FUNDING_PILOT_PARTIES")) {
+		party, err := id.Parse(raw)
+		if err != nil {
+			return v, errors.New("KWEGO_FUNDING_PILOT_PARTIES must be a comma list of party ids")
+		}
+		v.FundingPilot = append(v.FundingPilot, party)
 	}
 
 	switch s := env("KWEGO_SCREENING"); s {

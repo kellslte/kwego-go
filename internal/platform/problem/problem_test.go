@@ -35,7 +35,7 @@ func TestWriteIsRFC9457(t *testing.T) {
 func TestCatalogueStatusAndCodesAreUnique(t *testing.T) {
 	seen := map[string]bool{}
 	for _, p := range []Problem{Validation, Unauthenticated, Forbidden, NotFound, Conflict,
-		IdempotencyNeeded, IdempotencyReused, InsufficientFunds, RateLimited, Internal} {
+		IdempotencyNeeded, NotEligible, AccountRefused, IdempotencyReused, InsufficientFunds, RateLimited, Internal} {
 		if seen[p.Code] {
 			t.Errorf("duplicate code %s", p.Code)
 		}

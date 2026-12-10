@@ -456,17 +456,36 @@ func (s *Service) Logout(ctx context.Context, access string) error {
 	return s.d.Store.RevokeSession(ctx, sess.ID, s.d.Clock.Now())
 }
 
-// Authenticate resolves an access token to a principal. Anything wrong is ErrSessionInvalid.
+// Authenticate resolves an access token to a principal. A token that does not entitle its holder
+// is ErrSessionInvalid; failing to find out is a different error.
 func (s *Service) Authenticate(ctx context.Context, access string) (Principal, error) {
 	sess, err := s.d.Store.SessionByAccess(ctx, hashToken(access))
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return Principal{}, err
+	}
 	if err != nil || !sess.AccessValid(s.d.Clock.Now()) {
 		return Principal{}, ErrSessionInvalid
 	}
 	p, err := s.d.Store.GetParty(ctx, sess.Party)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return Principal{}, err
+	}
 	if err != nil || !p.CanSignIn() {
 		return Principal{}, ErrSessionInvalid
 	}
 	return Principal{Party: p.ID, Session: sess.ID, Roles: p.Roles, EmailVerified: p.EmailVerified(), PhoneVerified: p.PhoneVerified()}, nil
+}
+
+// Contact is where a party is reached; empty phone means none is verified.
+func (s *Service) Contact(ctx context.Context, party id.ID) (email, phone string, err error) {
+	p, err := s.d.Store.GetParty(ctx, party)
+	if err != nil {
+		return "", "", err
+	}
+	if p.PhoneVerified() {
+		phone = p.Phone
+	}
+	return p.Email, phone, nil
 }
 
 // Suspend blocks a party and ends all its sessions. It performs no authorisation: it is

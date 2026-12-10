@@ -67,3 +67,21 @@ Runbook:
 - Without a screening setting, screening stays unwired and every case waits: set `provider_embedded` only after confirming the Didit workflow includes AML screening.
 
 Vendor console setup before going live: publish the two Didit workflows and the Dojah Tier 2 widget, run each once in sandbox, and confirm the Dojah Tier 2 widget includes the ID, selfie and **address verification** steps (`data.id`, `data.selfie`, `data.address`); uploads under `additional_document` are not treated as proof. Enable a face match between the selfie and the ID in the widget. In the Didit Tier 2 workflow include proof of address and leave the name/address mismatch action at Review or Decline.
+
+## GBP/EUR funding (Clear Junction)
+
+Off unless the `KWEGO_CLEARJUNCTION_*` base URL, key, password and postback URL and `KWEGO_FUNDING_IBAN_KEY` are set (with the encryption keys). Clear Junction accepts calls only from allow-listed IP addresses, and rejects a request whose clock is more than 5 minutes off. To open it for a pilot: run `cmd/provision`; point Clear Junction's payin, refund and allocation notifications at `POST /webhooks/funding/clearjunction`; list staff party ids in `KWEGO_FUNDING_PILOT_PARTIES`; set the `fund_credit.limit.t2.gbp` and `eur` controls; then open `funding.enabled` (both need a second person). Read ADR 0009 first: it lists what must be confirmed in the sandbox.
+
+Jobs: `funding_sweep` follows up accounts and payins; `funding_audit` fails when a credited payin does not match the ledger or was reported reversed, and warns about payins held for over an hour.
+
+| Held reason (`funding.payins.reason`) | Meaning and action |
+| --- | --- |
+| `not_final` | The provider has not finished. Wait. |
+| `provider_refused` | Refused or returned by the provider. No credit; check with the provider if the customer disputes it. |
+| `unknown_order` | The provider does not know the announced order. Investigate if it persists. |
+| `unknown_account`, `binding_mismatch` | Money on an account or customer that does not match ours. A person must trace it with the provider. |
+| `bad_evidence` | The provider's answer is not self-consistent. Raise with the provider. |
+| `not_eligible` | Blocked or inactive party, or above the deposit limit. Resolve the cause; the next check credits it. |
+| `wallet_unavailable` | The wallet is frozen or closed. |
+| `refund_announced` | A refund of this payin was announced and not declined. It is not credited while that stands. |
+| `reversal_reported` | A credited payin is no longer final at the provider. Recover by hand through the four-eyes process. |

@@ -14,7 +14,10 @@ func TestEveryActionHasACompleteRule(t *testing.T) {
 		if !ok {
 			t.Fatalf("action %q has no rule", a)
 		}
-		if len(r.Checks) == 0 || r.CapabilityKey == "" || r.MinTier < 1 {
+		// The only exceptions, each deliberate (see Policy): opening an account moves no amount,
+		// and money that has already arrived is not stranded by a closed switch.
+		exempt := map[domain.Action]domain.Check{domain.ActionFundAccount: domain.WithinLimit, domain.ActionFundCredit: domain.CapabilityOpen}[a]
+		if len(r.Checks) == 0 || (r.CapabilityKey == "") != (exempt == domain.CapabilityOpen) || r.MinTier < 1 {
 			t.Errorf("action %q has an incomplete rule: %+v", a, r)
 		}
 		seen := map[domain.Check]bool{}
@@ -25,11 +28,11 @@ func TestEveryActionHasACompleteRule(t *testing.T) {
 			seen[c] = true
 		}
 		for _, must := range []domain.Check{domain.AccountActive, domain.EmailVerified, domain.AccessAllowed, domain.KYCTier, domain.CapabilityOpen, domain.WithinLimit} {
-			if !seen[must] {
+			if !seen[must] && must != exempt {
 				t.Errorf("%q is missing check %s", a, must)
 			}
 		}
-		if r.Checks[len(r.Checks)-1] != domain.WithinLimit {
+		if exempt != domain.WithinLimit && r.Checks[len(r.Checks)-1] != domain.WithinLimit {
 			t.Errorf("%q: the limit check must be last", a)
 		}
 	}

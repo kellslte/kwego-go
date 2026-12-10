@@ -42,12 +42,16 @@ func run(log *slog.Logger) error {
 	}
 	defer pool.Close()
 	var ports bootstrap.Ports
+	var funding *bootstrap.Funding
 	if len(cfg.EncryptionKeys) > 0 {
 		core, err := bootstrap.BuildCore(ctx, pool, cfg, log, clock.System{}, bootstrap.CoreProviders{})
 		if err != nil {
 			return err
 		}
 		ports.Eligibility = core.PayoutEligibility()
+		if funding, err = bootstrap.BuildFunding(pool, cfg, core, log, clock.System{}); err != nil {
+			return err
+		}
 	} else {
 		log.Warn("KWEGO_ENCRYPTION_KEYS is not set: identity, compliance and eligibility are off, so payouts fail closed")
 	}
@@ -64,13 +68,14 @@ func run(log *slog.Logger) error {
 		defer cancel()
 		// Ready needs the database and the platform ledger accounts: an enabled provider with
 		// missing accounts is not operationally ready (fails closed).
-		if err := pool.Ping(c); err != nil || payout.Ready(c) != nil {
+		if err := pool.Ping(c); err != nil || payout.Ready(c) != nil || funding.Ready(c) != nil {
 			problem.Write(w, problem.New("not_ready", http.StatusServiceUnavailable, "The service is not ready"))
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	payout.Webhooks.Register(mux)
+	funding.Register(mux)
 
 	srv := &http.Server{
 		Addr: cfg.APIAddr, Handler: mux,

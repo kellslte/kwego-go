@@ -5,10 +5,14 @@ package domain
 // Action is something a party asks to do that the platform may refuse.
 type Action string
 
-const ActionPayout Action = "payout"
+const (
+	ActionPayout      Action = "payout"
+	ActionFundAccount Action = "fund_account" // open a receiving account
+	ActionFundCredit  Action = "fund_credit"  // credit money that has already arrived
+)
 
 // AllActions is every action the platform knows. Adding one here without a Rule fails the tests.
-func AllActions() []Action { return []Action{ActionPayout} }
+func AllActions() []Action { return []Action{ActionPayout, ActionFundAccount, ActionFundCredit} }
 
 // Check names one step of the chain.
 type Check string
@@ -52,6 +56,18 @@ var Policy = map[Action]Rule{
 		MinTier:       1,
 		CapabilityKey: "payout.enabled",
 		Checks:        []Check{AccountActive, EmailVerified, PhoneVerified, AccessAllowed, KYCTier, CapabilityOpen, WithinLimit},
+	},
+	// Tier 2: the provider needs a verified document. No amount, so no limit.
+	ActionFundAccount: {
+		MinTier:       2,
+		CapabilityKey: "funding.enabled",
+		Checks:        []Check{AccountActive, EmailVerified, PhoneVerified, AccessAllowed, KYCTier, CapabilityOpen},
+	},
+	// No capability switch: closing funding stops new accounts, it must not strand money that has
+	// arrived. A deposit above the limit is held, not returned.
+	ActionFundCredit: {
+		MinTier: 2,
+		Checks:  []Check{AccountActive, EmailVerified, AccessAllowed, KYCTier, WithinLimit},
 	},
 }
 

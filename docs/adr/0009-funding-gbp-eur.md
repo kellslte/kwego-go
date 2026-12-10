@@ -1,0 +1,57 @@
+# ADR 0009: GBP/EUR funding through Clear Junction (first money slice)
+
+Status: built against a fake provider; not enabled. Implements spec Phase 4.
+
+## Decision
+
+- A customer on the pilot list opens one receiving account (virtual IBAN). It is multi-currency (Clear Junction confirmed this for the GB vIBAN, as recorded in the Laravel code): GBP or EUR arriving on it is credited to the wallet of that currency: provider clearing (funding) to customer wallet, one journal per provider order.
+- **A webhook is a hint, never evidence.** After the signature check we store the order reference and nothing else. A worker asks Clear Junction what the order is and credits only from that answer. Replayed, reordered or edited notifications cannot move money, and the webhook and the retry path are one path.
+- **Final** means `captured` with operational status `captured` and compliance `clean` or `approved`, one supported currency, exact amounts, net not above gross. Anything unrecognised is not final.
+- **Two bindings must agree:** the receiving IBAN belongs to an account we opened, and the customer id on the order is that account's party.
+- **Exactly once:** one row per provider order; the journal key is that row's id; the row is bound (`confirmed`) before the journal is posted and `credited` after, so a crash repeats safely. The database refuses to change a bound row.
+- **A delayed credit is re-proved.** A confirmed payin whose journal is not yet posted is checked with the provider and eligibility again before posting.
+- **Held, not lost.** A payin that cannot be credited yet stays `received` with a reason code and is asked about again with backoff (a refused one waits for the provider to announce it again).
+- **Reversals** are never debited automatically: the row is flagged and the audit job fails until a person acts. Nothing can mark a flag resolved until staff approvals exist, so after a hand recovery the job stays failing; ledger mismatches are reported as separate errors.
+
+## Who may
+
+Opening an account: pilot list, active party with verified email (and phone when the SMS control is on), KYC tier 2, access not blocked, `funding.enabled`. Crediting: the same standing checks and a per-deposit limit (`fund_credit.limit.t2.gbp` / `eur`, default 0 = hold everything), but not the switch: closing funding must not strand money already sent.
+
+## Account holder details
+
+Name, date of birth, document type, number and country come from the approved KYC case (the read is recorded). The provider also wants birth place, a structured address, and the document's country and expiry, which KYC does not hold: the customer supplies them, and the country must match and every word of street, city, state and post code must appear in the verified address.
+
+## Idempotency of `POST /funding/accounts`
+
+Deliberately by party, not by `Idempotency-Key`: a party has one live account, so repeating the request, with any key or changed details, returns that account and never makes a second. If the order never reached the provider, only a repeat of this request resends it (the details are not stored), so a client posts again while the account stays pending. The header is required for consistency with the API conventions and is not stored.
+
+## Refunds
+
+An announced refund is recorded by its own reference, even if its payin has not arrived yet, and its status is asked from the provider. Until that says `declined`, an uncredited payin is held and a credited one is flagged. A partial refund holds the whole payin for a person.
+
+## Provider contract
+
+Source of truth: Clear Junction's OpenAPI contract, `https://api-docs.clearjunction.com/openapi/openapi.yaml`, read 2026-12-10. Where the Laravel integration differs, the contract is followed:
+
+| Subject                     | Contract                                                                | Laravel                                                 |
+| --------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------- |
+| `Authorization`             | `Bearer <sha512>` in requests and notifications                         | bare hash; rejects a notification that carries `Bearer` |
+| Unknown reference           | HTTP 400, error code `016`                                              | (we first assumed 404)                                  |
+| Document types              | `passport`, `driverLicense`, `idCard`, `other`                          | `passport`, `driver_licence` only                       |
+| Required individual fields  | names, birth date, address, document with expiry at least a month ahead | also requires phone and birth place                     |
+| `walletUuid`, `ibanCountry` | optional                                                                | always sent                                             |
+| Refunds                     | separate `refundNotification` naming the original order                 | not handled                                             |
+| Payin `returned` flag       | present                                                                 | not read                                                |
+
+Inbound, a bare hash is still accepted, because production receives them today.
+
+## Not done, and needed before a pilot
+
+1. **Customer HTTP API** for registration, sign-in and KYC does not exist; `GET/POST /funding/accounts` accept a session token that nothing over HTTP can issue yet. There is also no `api/openapi.yaml` yet.
+2. **Reconciliation against Clear Junction.** The audit proves our records match our ledger; it cannot find a payin whose notification never arrived. The contract has `POST /v7/gate/reports/transactionReport` for this; it is not built, and spec Phase 4 is not complete without it.
+3. **Sandbox confirmation** of what the contract leaves open: the values of `operStatus` and `complianceStatus` (we credit only `captured` with `clean` or `approved`); whether a payin can read `settled` after `captured` (today it is held, not credited); whether a refunded payin itself changes status; whether a GBP payin always carries the IBAN (it is optional for UK transfers, and without it the payin is held); which form of `Authorization` is sent.
+4. **Account closed or blocked by the provider** (`virtualAccountActionNotification`) is not reflected: the customer keeps seeing the IBAN.
+
+## Accepted limits
+
+The provider accepts only unaccented Latin letters in names and a limited set in addresses; others cannot open an account. KYC holds the address as one line: an address verified without a city or post code cannot open an account, and the customer cannot resubmit at the same tier. Capturing address parts in KYC fixes both this and the looseness of matching them. No KweGo fee on deposits (the provider's net amount is credited). One name string is split into first, middle and last. The payer's identity is not screened by us: we rely on the provider's compliance status.

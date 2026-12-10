@@ -19,6 +19,8 @@ import (
 	controlsdomain "github.com/kwegofx/kwegofx/internal/controls/domain"
 	eligpg "github.com/kwegofx/kwegofx/internal/eligibility/adapters/postgres"
 	eligapp "github.com/kwegofx/kwegofx/internal/eligibility/app"
+	fundingapp "github.com/kwegofx/kwegofx/internal/funding/app"
+	fundingdomain "github.com/kwegofx/kwegofx/internal/funding/domain"
 	"github.com/kwegofx/kwegofx/internal/identity/adapters/argon2"
 	"github.com/kwegofx/kwegofx/internal/identity/adapters/notify"
 	identitypg "github.com/kwegofx/kwegofx/internal/identity/adapters/postgres"
@@ -127,6 +129,11 @@ func BuildCore(ctx context.Context, pool *pgxpool.Pool, cfg Config, log *slog.Lo
 	req := &requester{}
 	reg, err := controlsdomain.NewRegistry(append(controlsdomain.Platform().All(), controlsapp.LimitDefinitions(
 		[]string{string(payoutAction)}, limitedTiers, currencyCodes(cfg.Currencies))...)...)
+	if err != nil {
+		return nil, err
+	}
+	reg, err = controlsdomain.NewRegistry(append(reg.All(), controlsapp.LimitDefinitions(
+		[]string{fundingapp.ActionCredit}, limitedTiers, fundingdomain.Currencies())...)...)
 	if err != nil {
 		return nil, err
 	}
