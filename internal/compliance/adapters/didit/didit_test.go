@@ -188,3 +188,64 @@ func TestRequireAMLSendsAnApprovalWithoutAScreeningStepToAPerson(t *testing.T) {
 		t.Fatalf("%+v", res)
 	}
 }
+
+func TestTierTwoUsesItsOwnWorkflowAndNeedsDocumentAndAddress(t *testing.T) {
+	doc := `[{"status":"Approved","first_name":"Ada","last_name":"Lovelace","date_of_birth":"1990-01-02","document_number":"X-123"}]`
+	body := func(wfID, docs, poa string) string {
+		return fmt.Sprintf(`{"session_id":%q,"workflow_id":%q,"vendor_data":%q,"environment":"sandbox","status":"Approved","id_verifications":%s,"aml_screenings":[{"status":"Approved"}],"poa_verifications":%s}`, sid, wfID, ref, docs, poa)
+	}
+	r := req(sid)
+	r.Target, r.Sub.DocumentNumber = domain.Tier2, "x123"
+	var answer string
+	var created map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, hr *http.Request) {
+		if hr.Method == http.MethodPost {
+			_ = json.NewDecoder(hr.Body).Decode(&created)
+			_, _ = fmt.Fprintf(w, `{"session_id":%q,"url":"https://verify.didit.me/s/a","status":"Not Started","workflow_id":"wf-2","vendor_data":%q}`, sid, ref)
+			return
+		}
+		_, _ = w.Write([]byte(answer))
+	}))
+	defer srv.Close()
+	p, err := didit.New(didit.Config{APIKey: "k", WorkflowID: wf, Tier2WorkflowID: "wf-2", BaseURL: srv.URL, AllowInsecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := r
+	open.Session, open.Sub.Address = "", "1 High Street"
+	if res, err := p.Verify(context.Background(), open); err != nil || res.Outcome != domain.Pending || created["workflow_id"] != "wf-2" ||
+		fmt.Sprint(created["expected_details"]) != "map[address:1 High Street country:GBR]" {
+		t.Fatalf("%+v %v %v", res, err, created)
+	}
+	// A session opened on the Tier 1 flow still counts, but only for Tier 1.
+	answer = body(wf, doc, `[]`)
+	if res, err := p.Verify(context.Background(), r); err != nil || res.Outcome != domain.Verified || res.Assured != domain.Tier1 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	for _, c := range []struct {
+		name, body string
+		out        domain.Outcome
+		reason     string
+	}{
+		{"document and address", body("wf-2", doc, `[{"status":"Approved","expected_details_address":"1 High Street"}]`), domain.Verified, ""},
+		{"no address", body("wf-2", doc, `[]`), domain.Review, "address_unverified"},
+		{"address mismatch warning", body("wf-2", doc, `[{"status":"Approved","expected_details_address":"x","warnings":[{"risk":"ADDRESS_MISMATCH_WITH_PROVIDED"}]}]`), domain.Review, "address_unverified"},
+		{"address never compared", body("wf-2", doc, `[{"status":"Approved"}]`), domain.Review, "address_unverified"},
+		{"address in review", body("wf-2", doc, `[{"status":"Approved","expected_details_address":"x"},{"status":"In Review"}]`), domain.Review, "address_unverified"},
+		{"other document", body("wf-2", `[{"status":"Approved","first_name":"Ada","last_name":"Lovelace","date_of_birth":"1990-01-02","document_number":"Z9"}]`, `[{"status":"Approved","expected_details_address":"1 High Street"}]`), domain.Review, "identity_mismatch"},
+		{"unknown workflow", body("wf-9", doc, `[{"status":"Approved","expected_details_address":"1 High Street"}]`), domain.Review, "binding_mismatch"},
+	} {
+		answer = c.body
+		res, err := p.Verify(context.Background(), r)
+		if err != nil || res.Outcome != c.out || res.Reason != c.reason || (c.out == domain.Verified && res.Assured != domain.Tier2) {
+			t.Errorf("%s: %+v %v", c.name, res, err)
+		}
+	}
+}
+
+func TestExpiredDocumentFails(t *testing.T) {
+	fk := &fake{decision: dec("Kyc Expired", "sandbox", `[]`, `[]`)}
+	if res, _ := fk.run(t).Verify(context.Background(), req(sid)); res.Outcome != domain.Failed || res.Reason != "document_expired" {
+		t.Fatalf("%+v", res)
+	}
+}

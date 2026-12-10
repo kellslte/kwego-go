@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/text/language"
+
 	"github.com/kwegofx/kwegofx/internal/compliance/adapters"
 	"github.com/kwegofx/kwegofx/internal/compliance/app"
 	"github.com/kwegofx/kwegofx/internal/compliance/domain"
@@ -28,16 +30,18 @@ var sessionRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,255}$`)
 
 type Config struct {
 	APIKey     string
-	WorkflowID string
+	WorkflowID string // Tier 1: ID verification, liveness, AML
+	// Tier2WorkflowID adds proof of address. Empty means Tier 2 runs the Tier 1 workflow and a
+	// person checks the document and address.
+	Tier2WorkflowID string
 	// CallbackURL is where Didit sends the customer afterwards (optional, https). The decision is
 	// still read by polling, never from the redirect.
 	CallbackURL string
 	// Production selects which Didit environment's decisions are trusted: "production"/"live"
 	// when true, "sandbox"/"test" otherwise.
 	Production bool
-	// RequireAML makes an approval need an AML screening entry in the decision. Set it when the
-	// platform relies on Didit's own AML step (KWEGO_SCREENING=provider_embedded): an approval
-	// from a workflow that has no such step is then sent to a person instead.
+	// RequireAML makes an approval need an AML screening entry in the decision. An approval from a
+	// workflow that has no such step is sent to a person instead. The platform always sets it.
 	RequireAML    bool
 	BaseURL       string // override for tests; https unless AllowInsecure and loopback
 	AllowInsecure bool
@@ -83,6 +87,14 @@ func (p *Provider) Verify(ctx context.Context, req app.VerifyRequest) (app.Resul
 	return p.decide(ctx, req)
 }
 
+// workflow is the Didit flow for the tier asked, and the tier its approval covers.
+func (p *Provider) workflow(target domain.Tier) (string, domain.Tier) {
+	if target >= domain.Tier2 && p.cfg.Tier2WorkflowID != "" {
+		return p.cfg.Tier2WorkflowID, domain.Tier2
+	}
+	return p.cfg.WorkflowID, domain.Tier1
+}
+
 func (p *Provider) endpoint(parts ...string) string {
 	u := *p.base
 	u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.Join(parts, "/") + "/"
@@ -125,17 +137,25 @@ func (p *Provider) do(ctx context.Context, method, target string, body []byte) (
 var reusable = map[string]bool{"not started": true, "in progress": true, "awaiting user": true, "resubmitted": true}
 
 func (p *Provider) open(ctx context.Context, req app.VerifyRequest) (app.Result, error) {
-	// ponytail: Didit has no idempotency key. vendor_data = our case id makes a duplicate session
-	// traceable; a crash between this call and SaveProgress can leave one orphan session (harmless:
-	// it is never polled); a concurrent Submit and sweep can do the same only if Submit takes longer
-	// than the 30s poll gap. Upgrade path: list-by-vendor_data before creating, if Didit offers it.
+	// Didit returns the existing unfinished session for the same (workflow, vendor_data), so a
+	// repeat of this call for one case does not open a second one.
+	wf, _ := p.workflow(req.Target)
 	payload := map[string]any{
-		"workflow_id": p.cfg.WorkflowID,
+		"workflow_id": wf,
 		"vendor_data": req.Ref,
 		"language":    "en",
 	}
 	if p.cfg.CallbackURL != "" {
 		payload["callback"] = p.cfg.CallbackURL
+	}
+	if _, covers := p.workflow(req.Target); covers >= domain.Tier2 {
+		// Didit compares the proof of address with what the customer typed; it needs the country
+		// as ISO 3166-1 alpha-3.
+		region, err := language.ParseRegion(req.Sub.Country)
+		if err != nil {
+			return app.Result{Outcome: domain.Review, Reason: "unsupported_country"}, nil
+		}
+		payload["expected_details"] = map[string]string{"address": req.Sub.Address, "country": region.ISO3()}
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -156,7 +176,7 @@ func (p *Provider) open(ctx context.Context, req app.VerifyRequest) (app.Result,
 		VendorData string `json:"vendor_data"`
 	}
 	if json.Unmarshal(body, &out) != nil || !sessionRe.MatchString(out.SessionID) ||
-		out.WorkflowID != p.cfg.WorkflowID || out.VendorData != req.Ref ||
+		out.WorkflowID != wf || out.VendorData != req.Ref ||
 		!reusable[strings.ToLower(strings.TrimSpace(out.Status))] || !p.hostedURL(out.URL) {
 		return app.Result{}, errors.New("didit: unrecognised session response")
 	}
@@ -178,11 +198,12 @@ func (p *Provider) hostedURL(raw string) bool {
 }
 
 type document struct {
-	Status      string `json:"status"`
-	FirstName   string `json:"first_name"`
-	LastName    string `json:"last_name"`
-	FullName    string `json:"full_name"`
-	DateOfBirth string `json:"date_of_birth"`
+	Status         string `json:"status"`
+	DocumentNumber string `json:"document_number"`
+	FirstName      string `json:"first_name"`
+	LastName       string `json:"last_name"`
+	FullName       string `json:"full_name"`
+	DateOfBirth    string `json:"date_of_birth"`
 }
 
 type decision struct {
@@ -195,6 +216,13 @@ type decision struct {
 	AML            []struct {
 		Status string `json:"status"`
 	} `json:"aml_screenings"`
+	Address []struct {
+		Status   string `json:"status"`
+		Expected string `json:"expected_details_address"`
+		Warnings []struct {
+			Risk string `json:"risk"`
+		} `json:"warnings"`
+	} `json:"poa_verifications"`
 }
 
 func (p *Provider) envOK(env string) bool {
@@ -216,12 +244,13 @@ func (p *Provider) decide(ctx context.Context, req app.VerifyRequest) (app.Resul
 	if status < 200 || status > 299 {
 		return app.Result{}, fmt.Errorf("didit: decision status %d", status)
 	}
+	wf, _ := p.workflow(req.Target)
 	var d decision
 	if json.Unmarshal(body, &d) != nil {
 		return app.Result{}, errors.New("didit: unrecognised decision response")
 	}
 	// Bound to us, or it is not about this case. A person looks at it; nothing is approved.
-	if d.SessionID != req.Session || d.WorkflowID != p.cfg.WorkflowID || d.VendorData != req.Ref || !p.envOK(d.Environment) {
+	if d.SessionID != req.Session || d.WorkflowID != wf && d.WorkflowID != p.cfg.WorkflowID || d.VendorData != req.Ref || !p.envOK(d.Environment) {
 		return app.Result{Outcome: domain.Review, Reason: "binding_mismatch"}, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(d.Status)) {
@@ -231,6 +260,8 @@ func (p *Provider) decide(ctx context.Context, req app.VerifyRequest) (app.Resul
 		return app.Result{Outcome: domain.Failed, Reason: "provider_declined"}, nil
 	case "in review":
 		return app.Result{Outcome: domain.Review, Reason: "provider_review"}, nil
+	case "kyc expired":
+		return app.Result{Outcome: domain.Failed, Reason: "document_expired"}, nil
 	case "expired", "abandoned":
 		return app.Result{Outcome: domain.Failed, Reason: "session_expired"}, nil
 	case "not started", "in progress", "awaiting user", "resubmitted":
@@ -256,11 +287,40 @@ func (p *Provider) approved(req app.VerifyRequest, d decision) app.Result {
 		}
 		if strings.TrimSpace(doc.DateOfBirth) == req.Sub.DateOfBirth &&
 			adapters.NamesMatch(req.Sub.FullName, []string{doc.FirstName, doc.LastName, doc.FullName}) {
-			return app.Result{Outcome: domain.Verified}
+			return p.assure(req, d, doc)
 		}
 		return app.Result{Outcome: domain.Review, Reason: "identity_mismatch"}
 	}
 	return app.Result{Outcome: domain.Review, Reason: "no_verified_document"}
+}
+
+// assure says which tier the approval covers. Tier 2 additionally needs the typed document number
+// to be the verified one and an approved proof of address.
+func (p *Provider) assure(req app.VerifyRequest, d decision, doc document) app.Result {
+	// A session opened on the Tier 1 workflow (set up before Tier 2 was configured) covers Tier 1 only.
+	if wf, covers := p.workflow(req.Target); covers < domain.Tier2 || d.WorkflowID != wf {
+		return app.Result{Outcome: domain.Verified, Assured: domain.Tier1}
+	}
+	// The document's own number only: what was typed is passed on as the verified number, and a
+	// personal number printed on the document is not that.
+	if !adapters.SameDocument(req.Sub.DocumentNumber, doc.DocumentNumber) {
+		return app.Result{Outcome: domain.Review, Reason: "identity_mismatch"}
+	}
+	for _, a := range d.Address {
+		// Approved, compared with the typed address (Didit echoes it), and no mismatch warning: the
+		// workflow's action for a mismatch is configurable, so the warning is checked too.
+		bad := !strings.EqualFold(strings.TrimSpace(a.Status), "approved") || a.Expected == ""
+		for _, w := range a.Warnings {
+			bad = bad || strings.Contains(w.Risk, "MISMATCH")
+		}
+		if bad {
+			return app.Result{Outcome: domain.Review, Reason: "address_unverified"}
+		}
+	}
+	if len(d.Address) == 0 {
+		return app.Result{Outcome: domain.Review, Reason: "address_unverified"}
+	}
+	return app.Result{Outcome: domain.Verified, Assured: domain.Tier2}
 }
 
 var _ app.KYCProvider = (*Provider)(nil)

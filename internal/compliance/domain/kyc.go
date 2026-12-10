@@ -82,13 +82,13 @@ type Case struct {
 	// id, and the link the customer opens to complete verification. Both are sensitive; never log.
 	ProviderSession string
 	ActionURL       string
-	// IdentityVerified means the provider already confirmed identity; only screening (or a person) is
-	// left, so a retry must not call, and pay, the provider again.
-	IdentityVerified bool
-	Reason           string // reason code, never personal data
-	SubmittedAt      time.Time
-	DecidedAt        *time.Time
-	Version          int64
+	// AssuredTier is what the provider already verified (0 = nothing yet). Once set, only screening
+	// (or a person) is left, so a retry must not call, and pay, the provider again.
+	AssuredTier Tier
+	Reason      string // reason code, never personal data
+	SubmittedAt time.Time
+	DecidedAt   *time.Time
+	Version     int64
 }
 
 func NewCase(cid, party id.ID, target Tier, now time.Time) (Case, error) {

@@ -2,9 +2,9 @@
 
 Every HTTP response follows published standards. Where a rule is already code, the file is named.
 
-## A note on "IEEE"
+## Which standards
 
-IEEE does not define JSON or HTTP response shapes; those come from the IETF (RFCs), ISO and W3C, listed below. The one IEEE standard that matters here is **IEEE 754** (binary floating point), and it is why money is never a JSON number: most JSON clients parse numbers as IEEE 754 binary64, which cannot hold decimal amounts exactly (see RFC 7493 §2.2). IEEE 754 is therefore a standard we design around, not adopt. If a specific IEEE standard was intended, record it in ADR 0003.
+IETF RFCs (the owner's choice), plus ISO and W3C where those are the published reference, listed below. Money is never a JSON number: most clients parse numbers as binary floating point (IEEE 754 binary64), which cannot hold decimal amounts exactly (RFC 7493 §2.2).
 
 ## Standards adopted
 

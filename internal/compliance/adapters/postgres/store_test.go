@@ -103,15 +103,15 @@ func TestVerifiedIdentityIsStoredAndNeverUnset(t *testing.T) {
 	if err := st.InsertCase(ctx, c, "k1.n.c", app.Event{Party: party, Case: &c.ID, Action: "submitted", At: now}); err != nil {
 		t.Fatal(err)
 	}
-	c.IdentityVerified = true
+	c.AssuredTier = domain.Tier1
 	if err := st.SaveProgress(ctx, c); err != nil {
 		t.Fatal(err)
 	}
 	got, _, _ := st.GetCase(ctx, c.ID)
-	if !got.IdentityVerified {
+	if got.AssuredTier != domain.Tier1 {
 		t.Fatal("not stored")
 	}
-	if _, err := pool.Exec(ctx, `UPDATE compliance.cases SET identity_verified=false`); err == nil {
+	if _, err := pool.Exec(ctx, `UPDATE compliance.cases SET assured_tier=0`); err == nil {
 		t.Fatal("database allowed un-verifying an identity")
 	}
 }

@@ -85,21 +85,21 @@ func loadVendors(env func(string) string) (Vendors, error) {
 		v.Twilio = &cfg
 	}
 
-	if g, err := group(env, []string{"KWEGO_DOJAH_APP_ID", "KWEGO_DOJAH_SECRET_KEY", "KWEGO_DOJAH_MODE"}); err != nil {
+	if g, err := group(env, []string{"KWEGO_DOJAH_APP_ID", "KWEGO_DOJAH_SECRET_KEY", "KWEGO_DOJAH_MODE"}, "KWEGO_DOJAH_TIER2_WIDGET_ID"); err != nil {
 		return v, err
 	} else if g != nil {
 		mode := g["KWEGO_DOJAH_MODE"]
 		if mode != "production" && mode != "sandbox" {
 			return v, errors.New("KWEGO_DOJAH_MODE must be production or sandbox")
 		}
-		cfg := dojah.Config{AppID: g["KWEGO_DOJAH_APP_ID"], SecretKey: g["KWEGO_DOJAH_SECRET_KEY"], Sandbox: mode == "sandbox"}
+		cfg := dojah.Config{AppID: g["KWEGO_DOJAH_APP_ID"], SecretKey: g["KWEGO_DOJAH_SECRET_KEY"], Sandbox: mode == "sandbox", WidgetID: g["KWEGO_DOJAH_TIER2_WIDGET_ID"]}
 		if _, err := dojah.New(cfg); err != nil {
 			return v, fmt.Errorf("KWEGO_DOJAH_*: %w", err)
 		}
 		v.Dojah = &cfg
 	}
 
-	if g, err := group(env, []string{"KWEGO_DIDIT_API_KEY", "KWEGO_DIDIT_WORKFLOW_ID", "KWEGO_DIDIT_ENVIRONMENT"}, "KWEGO_DIDIT_CALLBACK_URL"); err != nil {
+	if g, err := group(env, []string{"KWEGO_DIDIT_API_KEY", "KWEGO_DIDIT_WORKFLOW_ID", "KWEGO_DIDIT_ENVIRONMENT"}, "KWEGO_DIDIT_CALLBACK_URL", "KWEGO_DIDIT_TIER2_WORKFLOW_ID"); err != nil {
 		return v, err
 	} else if g != nil {
 		e := g["KWEGO_DIDIT_ENVIRONMENT"]
@@ -107,7 +107,10 @@ func loadVendors(env func(string) string) (Vendors, error) {
 			return v, errors.New("KWEGO_DIDIT_ENVIRONMENT must be production or sandbox")
 		}
 		cfg := didit.Config{APIKey: g["KWEGO_DIDIT_API_KEY"], WorkflowID: g["KWEGO_DIDIT_WORKFLOW_ID"],
-			CallbackURL: g["KWEGO_DIDIT_CALLBACK_URL"], Production: e == "production"}
+			CallbackURL: g["KWEGO_DIDIT_CALLBACK_URL"], Tier2WorkflowID: g["KWEGO_DIDIT_TIER2_WORKFLOW_ID"], Production: e == "production",
+			// Always: an identity answer is cached while screening is unavailable, so one given
+			// without an AML check must never be the one a later screening setting approves.
+			RequireAML: true}
 		if _, err := didit.New(cfg); err != nil {
 			return v, fmt.Errorf("KWEGO_DIDIT_*: %w", err)
 		}
@@ -121,7 +124,6 @@ func loadVendors(env func(string) string) (Vendors, error) {
 			return v, errors.New("KWEGO_SCREENING=provider_embedded relies on the Didit workflow's AML step: configure KWEGO_DIDIT_* too")
 		}
 		v.Screening = s
-		v.Didit.RequireAML = true // an approval from a workflow with no AML step goes to a person
 	default:
 		return v, errors.New("KWEGO_SCREENING must be empty or provider_embedded")
 	}
@@ -169,7 +171,15 @@ func (v Vendors) providers() (CoreProviders, error) {
 		pv.KYC = kyc
 	}
 	if v.Screening == "provider_embedded" {
-		pv.Screener = screening.ProviderEmbedded{}
+		s := screening.ProviderEmbedded{}
+		if v.Dojah != nil {
+			d, err := dojah.New(*v.Dojah)
+			if err != nil {
+				return pv, err
+			}
+			s.Domestic = d
+		}
+		pv.Screener = s
 	}
 	return pv, nil
 }

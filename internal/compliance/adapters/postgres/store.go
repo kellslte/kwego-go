@@ -54,21 +54,21 @@ func (s *Store) InsertCase(ctx context.Context, c domain.Case, sealed string, e 
 	return tx.Commit(ctx)
 }
 
-const caseCols = `id,party_id,target_tier,status,provider_ref,reason_code,submitted_at,decided_at,version,pii_sealed,provider_session,action_url,identity_verified`
+const caseCols = `id,party_id,target_tier,status,provider_ref,reason_code,submitted_at,decided_at,version,pii_sealed,provider_session,action_url,assured_tier`
 
 func scanCase(row pgx.Row) (domain.Case, string, error) {
 	var c domain.Case
-	var tier int
+	var tier, assured int
 	var st string
 	var ref, reason, session, url *string
 	var sealed string
-	if err := row.Scan(&c.ID, &c.Party, &tier, &st, &ref, &reason, &c.SubmittedAt, &c.DecidedAt, &c.Version, &sealed, &session, &url, &c.IdentityVerified); err != nil {
+	if err := row.Scan(&c.ID, &c.Party, &tier, &st, &ref, &reason, &c.SubmittedAt, &c.DecidedAt, &c.Version, &sealed, &session, &url, &assured); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Case{}, "", domain.ErrNotFound
 		}
 		return domain.Case{}, "", err
 	}
-	c.Target, c.Status = domain.Tier(tier), domain.Status(st)
+	c.Target, c.Status, c.AssuredTier = domain.Tier(tier), domain.Status(st), domain.Tier(assured)
 	if ref != nil {
 		c.ProviderRef = *ref
 	}
@@ -86,6 +86,11 @@ func scanCase(row pgx.Row) (domain.Case, string, error) {
 
 func (s *Store) GetCase(ctx context.Context, cid id.ID) (domain.Case, string, error) {
 	return scanCase(s.pool.QueryRow(ctx, `SELECT `+caseCols+` FROM compliance.cases WHERE id=$1`, cid))
+}
+
+func (s *Store) ApprovedCase(ctx context.Context, party id.ID) (domain.Case, string, error) {
+	return scanCase(s.pool.QueryRow(ctx, `SELECT `+caseCols+` FROM compliance.cases WHERE party_id=$1 AND status='approved'
+	  ORDER BY target_tier DESC, decided_at DESC LIMIT 1`, party))
 }
 
 func (s *Store) SaveCase(ctx context.Context, before, after domain.Case, e app.Event, raiseTo domain.Tier) error {
@@ -214,13 +219,55 @@ func (s *Store) AddEvent(ctx context.Context, e app.Event) error { return addEve
 
 func (s *Store) RequestApplied(ctx context.Context, requestID id.ID) (bool, error) {
 	var done bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM compliance.events WHERE request_id=$1)`, requestID).Scan(&done)
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM compliance.events WHERE request_id=$1 AND action IN ('approved','rejected','access_unblocked'))`, requestID).Scan(&done)
 	return done, err
 }
 
+func (s *Store) RequestRefused(ctx context.Context, requestID id.ID) (string, error) {
+	var reason string
+	err := s.pool.QueryRow(ctx, `SELECT detail FROM compliance.events WHERE request_id=$1 AND action='approval_refused'`, requestID).Scan(&reason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return reason, err
+}
+
+func (s *Store) RecordRefusal(ctx context.Context, e app.Event) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// The case row first, as SaveCase locks it: the same order, so the two never deadlock.
+	if _, err := tx.Exec(ctx, `UPDATE compliance.cases SET version=version+1 WHERE id=$1`, e.Case); err != nil {
+		return err
+	}
+	// Under that lock: a run of this request that already decided the case is its outcome.
+	var decided bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM compliance.events WHERE request_id=$1 AND action IN ('approved','rejected','approval_refused'))`, e.RequestID).Scan(&decided); err != nil {
+		return err
+	}
+	if decided {
+		return nil // nothing moves
+	}
+	if err := addEvent(ctx, tx, e); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) LatestRefusal(ctx context.Context, caseID id.ID) (app.Refusal, error) {
+	var r app.Refusal
+	err := s.pool.QueryRow(ctx, `SELECT seq, detail, at FROM compliance.events WHERE case_id=$1 AND action='approval_refused' ORDER BY seq DESC LIMIT 1`, caseID).Scan(&r.Seq, &r.Reason, &r.At)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.Refusal{}, nil
+	}
+	return r, err
+}
+
 func (s *Store) SaveProgress(ctx context.Context, c domain.Case) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE compliance.cases SET provider_session=$3, action_url=$4, identity_verified=$5, version=version+1
-	  WHERE id=$1 AND version=$2 AND status='submitted'`, c.ID, c.Version, nullable(c.ProviderSession), nullable(c.ActionURL), c.IdentityVerified)
+	tag, err := s.pool.Exec(ctx, `UPDATE compliance.cases SET provider_session=$3, action_url=$4, assured_tier=$5, version=version+1
+	  WHERE id=$1 AND version=$2 AND status='submitted'`, c.ID, c.Version, nullable(c.ProviderSession), nullable(c.ActionURL), int(c.AssuredTier))
 	if err != nil {
 		return err
 	}

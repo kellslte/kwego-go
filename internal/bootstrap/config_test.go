@@ -140,7 +140,7 @@ func TestVendorConfigGroupsAreAllOrNothingAndNeverEchoSecrets(t *testing.T) {
 		"KWEGO_SMTP_HOST": "smtp.example.com", "KWEGO_SMTP_FROM_ADDRESS": "no-reply@example.com",
 		"KWEGO_SMTP_USERNAME": "u", "KWEGO_SMTP_PASSWORD": "smtp-secret-value",
 		"KWEGO_TWILIO_ACCOUNT_SID": "ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "KWEGO_TWILIO_AUTH_TOKEN": "twilio-secret-value", "KWEGO_TWILIO_FROM": "+14155550100",
-		"KWEGO_DOJAH_APP_ID": "app", "KWEGO_DOJAH_SECRET_KEY": "dojah-secret-value", "KWEGO_DOJAH_MODE": "sandbox",
+		"KWEGO_DOJAH_APP_ID": "app", "KWEGO_DOJAH_SECRET_KEY": "dojah-secret-value", "KWEGO_DOJAH_MODE": "sandbox", "KWEGO_DOJAH_TIER2_WIDGET_ID": "w2", "KWEGO_DIDIT_TIER2_WORKFLOW_ID": "wf2",
 		"KWEGO_DIDIT_API_KEY": "didit-secret-value", "KWEGO_DIDIT_WORKFLOW_ID": "wf", "KWEGO_DIDIT_ENVIRONMENT": "sandbox",
 		"KWEGO_SCREENING": "provider_embedded",
 	}
@@ -151,6 +151,9 @@ func TestVendorConfigGroupsAreAllOrNothingAndNeverEchoSecrets(t *testing.T) {
 	v := c.Vendors
 	if v.SMTP == nil || v.SMTP.Port != "587" || v.Twilio == nil || v.Dojah == nil || !v.Dojah.Sandbox || v.Didit == nil || v.Didit.Production || v.Screening != "provider_embedded" {
 		t.Fatalf("%+v", v)
+	}
+	if v.Dojah.WidgetID != "w2" || v.Didit.Tier2WorkflowID != "wf2" {
+		t.Fatalf("tier 2 flows not read: %+v %+v", v.Dojah, v.Didit)
 	}
 	// None configured is fine: placeholders stay.
 	if c, err = bootstrap.LoadConfig(env(good)); err != nil || c.Vendors.SMTP != nil || c.Vendors.Didit != nil {

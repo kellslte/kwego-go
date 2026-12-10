@@ -30,3 +30,24 @@ func TestNamesMatchIsExactOnComponentsAndRequiresDistinctOnes(t *testing.T) {
 		}
 	}
 }
+
+func TestSameDocumentIgnoresFormattingButNeverMatchesEmpty(t *testing.T) {
+	if !adapters.SameDocument("a 123-456", "A123456") || adapters.SameDocument("", "") || adapters.SameDocument("---", "") || adapters.SameDocument("A1", "A2") {
+		t.Fatal("document comparison")
+	}
+}
+
+func TestAddressMatchNeedsEveryTypedWord(t *testing.T) {
+	if !adapters.AddressMatches("1 Example Street", "1, EXAMPLE STREET, Akure, Nigeria") ||
+		adapters.AddressMatches("1 Example Street", "12 Example Close") || adapters.AddressMatches("Akure", "Akure") ||
+		adapters.AddressMatches("12 Allen Avenue Ikeja", "5 Allen Avenue, Block 12, Ikeja") ||
+		adapters.AddressMatches("Lagos Nigeria", "12 Adeola Street, Lagos, Nigeria") || adapters.AddressMatches("Adeola Street Lagos", "12 Adeola Street, Lagos") || adapters.AddressMatches("", "") {
+		t.Fatal("address comparison")
+	}
+}
+
+func TestAFlatNumberIsNotAHouseNumber(t *testing.T) {
+	if adapters.AddressMatches("5 Park Road", "Unit 5, Park Road, Ikeja") {
+		t.Fatal("matched a unit number")
+	}
+}

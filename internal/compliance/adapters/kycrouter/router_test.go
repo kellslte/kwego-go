@@ -36,3 +36,21 @@ func TestEmbeddedScreeningHoldsNigeria(t *testing.T) {
 		t.Fatal("foreign relies on the Didit AML step")
 	}
 }
+
+type domestic struct{ calls *int }
+
+func (d domestic) Screen(context.Context, string, domain.Submission) (bool, error) {
+	*d.calls++
+	return false, nil
+}
+
+func TestNigeriaIsScreenedByTheDomesticScreenerWhenThereIsOne(t *testing.T) {
+	n := 0
+	s := screening.ProviderEmbedded{Domestic: domestic{&n}}
+	if ok, err := s.Screen(context.Background(), "r", domain.Submission{Country: "NG"}); ok || err != nil || n != 1 {
+		t.Fatalf("%v %v %d", ok, err, n)
+	}
+	if ok, _ := s.Screen(context.Background(), "r", domain.Submission{Country: "GB"}); !ok || n != 1 {
+		t.Fatal("abroad is screened inside Didit")
+	}
+}

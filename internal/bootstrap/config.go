@@ -75,7 +75,7 @@ const minSecret = 16
 //	KWEGO_TWILIO_ACCOUNT_SID, _AUTH_TOKEN, _FROM          SMS for phone codes (all three or none)
 //	KWEGO_DOJAH_APP_ID, _SECRET_KEY, _MODE (production|sandbox)   Nigerian NIN check
 //	KWEGO_DIDIT_API_KEY, _WORKFLOW_ID, _ENVIRONMENT (production|sandbox), optional _CALLBACK_URL   other countries
-//	KWEGO_SCREENING               empty (fail closed) or provider_embedded (needs Didit; Nigeria stays manual)
+//	KWEGO_SCREENING               empty (fail closed) or provider_embedded (needs Didit; Nigeria uses Dojah AML if configured, else manual)
 //	KWEGO_PROVIDERS               comma list of enabled providers, from the catalog
 //	KWEGO_PROVIDER_<NAME>_BASE_URL, _KEY_ID, _SECRET, _WEBHOOK_SECRETS (comma list), _ALLOW_INSECURE
 func LoadConfig(env func(string) string) (Config, error) {

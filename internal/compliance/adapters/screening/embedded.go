@@ -1,6 +1,5 @@
-// Package screening holds the explicit opt-in screener for deployments with no standalone
-// sanctions/PEP vendor. It is never the default: bootstrap wires it only when the operator sets
-// KWEGO_SCREENING=provider_embedded, confirming the Didit workflow includes AML screening.
+// Package screening holds the screener used when foreign customers are screened inside the Didit
+// workflow. It is never the default: bootstrap wires it only for KWEGO_SCREENING=provider_embedded.
 package screening
 
 import (
@@ -10,16 +9,18 @@ import (
 	"github.com/kwegofx/kwegofx/internal/compliance/domain"
 )
 
-// ProviderEmbedded relies on the KYC vendor's own AML step: the Didit adapter already sends any
-// AML hit to review. Nigeria goes through the registry lookup, which does no list screening, so
-// every Nigerian case is held for a person until a screening vendor is wired.
-type ProviderEmbedded struct{}
+// ProviderEmbedded relies on Didit's AML step abroad (the Didit adapter sends any hit, or a missing
+// AML step, to review). Nigeria is screened by Domestic (Dojah AML); without one, a person does it.
+type ProviderEmbedded struct{ Domestic app.Screener }
 
-func (ProviderEmbedded) Screen(_ context.Context, _ string, sub domain.Submission) (bool, error) {
-	if sub.Country == "NG" {
+func (s ProviderEmbedded) Screen(ctx context.Context, ref string, sub domain.Submission) (bool, error) {
+	if sub.Country != "NG" {
+		return true, nil
+	}
+	if s.Domestic == nil {
 		return false, app.ErrScreeningManual
 	}
-	return true, nil
+	return s.Domestic.Screen(ctx, ref, sub)
 }
 
 var _ app.Screener = ProviderEmbedded{}

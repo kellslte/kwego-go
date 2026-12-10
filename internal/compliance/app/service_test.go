@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -64,10 +65,14 @@ func (p perms) Can(_ context.Context, a id.ID, _ string) error {
 	return errors.New("no")
 }
 
-type approvals struct{ kinds []string }
+type approvals struct {
+	kinds    []string
+	payloads [][]byte
+}
 
-func (a *approvals) Request(_ context.Context, _ id.ID, kind, _ string, _ []byte, _ string) (id.ID, error) {
+func (a *approvals) Request(_ context.Context, _ id.ID, kind, _ string, payload []byte, _ string) (id.ID, error) {
 	a.kinds = append(a.kinds, kind)
+	a.payloads = append(a.payloads, payload)
 	return id.V7{}.New(), nil
 }
 
@@ -77,6 +82,7 @@ type env struct {
 	scr   *screener
 	par   *parties
 	appr  *approvals
+	clk   *clock.Fixed
 	st    app.Store
 	staff id.ID
 	party id.ID
@@ -94,6 +100,7 @@ func setup(t *testing.T) (env, *postgres.Store) {
 	e := env{kyc: &kyc{result: app.Result{Outcome: domain.Verified}}, scr: &screener{clear: true}, par: &parties{active: true}, appr: &approvals{}, st: st,
 		staff: id.V7{}.New(), party: id.V7{}.New(), exec: pgtest.ExecFunc(pool)}
 	clk := clock.NewFixed(time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC))
+	e.clk = clk
 	e.svc = app.New(app.Deps{Store: st, KYC: e.kyc, Screen: e.scr, Sealer: kr, Parties: e.par, Auth: perms{e.staff: true}, Appr: e.appr, Clock: clk, IDs: id.V7{}})
 	return e, st
 }
@@ -129,7 +136,7 @@ func TestApprovedSubmissionRaisesTierAndPersonalDataIsSealed(t *testing.T) {
 		t.Fatal("the provider reference must be our case id")
 	}
 	_, sealed, _ := e.st.GetCase(ctx, c.ID)
-	if sealed == "" || bytes.Contains([]byte(sealed), []byte("Ada")) || bytes.Contains([]byte(sealed), []byte("1990")) {
+	if sealed == "" || bytes.Contains([]byte(sealed), []byte("Ada Lovelace")) || bytes.Contains([]byte(sealed), []byte("1990-05-17")) {
 		t.Fatal("personal data must not be readable at rest")
 	}
 	if _, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1); !errors.Is(err, domain.ErrNotUpgrade) {
@@ -234,31 +241,36 @@ func TestManualDecisionAppliesOnceAndRespectsFinalState(t *testing.T) {
 	if c.Status != domain.ManualReview {
 		t.Fatal(c.Status)
 	}
-	if _, err := e.svc.RequestManualDecision(ctx, id.V7{}.New(), c.ID, true, "r"); !errors.Is(err, app.ErrForbidden) {
+	if _, err := e.svc.RequestManualDecision(ctx, id.V7{}.New(), c.ID, true, "", "r"); !errors.Is(err, app.ErrForbidden) {
 		t.Fatalf("requester without permission: %v", err)
 	}
-	if _, err := e.svc.RequestManualDecision(ctx, e.staff, c.ID, true, "docs look fine"); err != nil || len(e.appr.kinds) != 1 || e.appr.kinds[0] != app.KindManual {
+	if _, err := e.svc.RequestManualDecision(ctx, e.staff, c.ID, true, "", "docs look fine"); err != nil || len(e.appr.kinds) != 1 || e.appr.kinds[0] != app.KindManual {
 		t.Fatalf("%v %v", err, e.appr.kinds)
 	}
+	if _, err := e.svc.RequestManualDecision(ctx, e.staff, c.ID, false, "screening_hit", "r"); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("a rejection cannot overrule screening: %v", err)
+	}
 	approver := id.V7{}.New()
-	req := e.approved(t, "kyc.manual", c.ID.String(), e.staff, approver, `{"approve":true}`)
+	payload := e.appr.payloads[0] // as RequestManualDecision built it
+	reject := []byte(strings.Replace(string(payload), `"approve":true`, `"approve":false`, 1))
+	req := e.approved(t, "kyc.manual", c.ID.String(), e.staff, approver, string(payload))
 	for i := 0; i < 3; i++ {
-		if err := e.svc.ApplyManual(ctx, req, approver, c.ID.String(), []byte(`{"approve":true}`)); err != nil {
+		if err := e.svc.ApplyManual(ctx, req, approver, c.ID.String(), payload); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if e.tier(t) != domain.Tier1 {
 		t.Fatal("approved case did not raise the tier")
 	}
-	// A different, later request cannot flip a decided case.
-	if err := e.svc.ApplyManual(ctx, e.approved(t, "kyc.manual", c.ID.String(), e.staff, approver, `{"approve":false}`), approver, c.ID.String(), []byte(`{"approve":false}`)); err != nil {
-		t.Fatal(err)
+	// A different, later request cannot flip a decided case, and is not reported as applied.
+	if err := e.svc.ApplyManual(ctx, e.approved(t, "kyc.manual", c.ID.String(), e.staff, approver, string(reject)), approver, c.ID.String(), reject); !errors.Is(err, app.ErrStaleApproval) {
+		t.Fatalf("an opposite decision was taken for applied: %v", err)
 	}
 	got, _, _ := e.st.GetCase(ctx, c.ID)
 	if got.Status != domain.Approved {
 		t.Fatalf("a decided case was changed: %s", got.Status)
 	}
-	if _, err := e.svc.RequestManualDecision(ctx, e.staff, c.ID, true, "r"); !errors.Is(err, domain.ErrNotReviewable) {
+	if _, err := e.svc.RequestManualDecision(ctx, e.staff, c.ID, true, "", "r"); !errors.Is(err, domain.ErrNotReviewable) {
 		t.Fatalf("a decided case offered for review: %v", err)
 	}
 	if e.svc.ValidateManual("not-a-uuid", []byte(`{}`)) == nil {
@@ -544,5 +556,219 @@ func TestLosingTheSessionRaceReturnsTheStoredSessionNotOurOwn(t *testing.T) {
 	c, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
 	if err != nil || c.ProviderSession != "sess-winner" || c.ActionURL != "https://verify.didit.me/winner" {
 		t.Fatalf("the customer must get the link that will be polled: %+v %v", c, err)
+	}
+}
+
+func TestTierTwoIsApprovedOnlyWhenTheProviderChecksCoveredIt(t *testing.T) {
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Verified, Assured: domain.Tier2}
+	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: "1 High St"}
+	c, err := e.svc.Submit(context.Background(), e.party, domain.Tier2, d2)
+	if err != nil || c.Status != domain.Approved || e.tier(t) != domain.Tier2 {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+// ask raises a manual decision as staff would and has a second person approve it.
+func (e env) ask(t *testing.T, cid id.ID, approve bool, overrule string) (id.ID, id.ID, []byte) {
+	t.Helper()
+	if _, err := e.svc.RequestManualDecision(context.Background(), e.staff, cid, approve, overrule, "r"); err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	payload := e.appr.payloads[len(e.appr.payloads)-1]
+	approver := id.V7{}.New()
+	return e.approved(t, "kyc.manual", cid.String(), e.staff, approver, string(payload)), approver, payload
+}
+
+func permanent(err error) bool {
+	var p interface{ Permanent() bool }
+	return errors.As(err, &p) && p.Permanent()
+}
+
+// A case sent to review before screening ran is screened when someone tries to approve it. An
+// answer is accepted only by a request made after it was shown.
+func TestAHandApprovalScreensFirst(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name     string
+		clear    bool
+		err      error
+		overrule string
+	}{
+		{"listed", false, nil, "screening_hit"},
+		{"cannot be screened automatically", false, app.ErrScreeningManual, "screening_manual"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e, _ := setup(t)
+			e.kyc.result = app.Result{Outcome: domain.Review, Reason: "address_unverified"}
+			k, err := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+			if err != nil || k.Status != domain.ManualReview {
+				t.Fatalf("%+v %v", k, err)
+			}
+			e.scr.clear, e.scr.err = c.clear, c.err
+			// Accepting an answer nobody has been shown is refused up front.
+			if _, err := e.svc.RequestManualDecision(ctx, e.staff, k.ID, true, c.overrule, "r"); !errors.Is(err, domain.ErrInvalid) {
+				t.Fatalf("overrule before it was shown: %v", err)
+			}
+			req, approver, payload := e.ask(t, k.ID, true, "")
+			if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); !permanent(err) || e.tier(t) != domain.Tier0 {
+				t.Fatalf("approved past screening: %v", err)
+			}
+			// Retried, the same request stays refused, and the case keeps its own reason.
+			e.scr.clear, e.scr.err = true, nil
+			if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); !permanent(err) {
+				t.Fatalf("retry of a refused request: %v", err)
+			}
+			e.scr.clear, e.scr.err = c.clear, c.err
+			if got, _, _ := e.st.GetCase(ctx, k.ID); got.Status != domain.ManualReview || got.Reason != "address_unverified" {
+				t.Fatalf("the case's own reason was lost: %+v", got)
+			}
+			// Now shown, it can be accepted.
+			req, approver, payload = e.ask(t, k.ID, true, c.overrule)
+			if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); err != nil || e.tier(t) != domain.Tier1 {
+				t.Fatalf("accepted knowingly: %v", err)
+			}
+		})
+	}
+
+	// Screening unwired or failing approves no one, whatever was accepted, and is retried.
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Review, Reason: "screening_hit"}
+	k, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	e.scr.err = errors.New("not wired")
+	req, approver, payload := e.ask(t, k.ID, true, "screening_hit")
+	if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); err == nil || permanent(err) || e.tier(t) != domain.Tier0 {
+		t.Fatalf("unwired screening: %v", err)
+	}
+}
+
+// The rules hold for a payload however it was raised: the generic approval path checks only shape.
+func TestAHandDecisionAppliesOnlyToTheCaseItWasMadeOn(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Review, Reason: "screening_hit"}
+	k, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	if _, err := e.svc.RequestManualDecision(ctx, e.staff, k.ID, true, "", "r"); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("approval of a screening hit without accepting it: %v", err)
+	}
+	v := fmt.Sprint(k.Version)
+	for _, bad := range []string{
+		`{"approve":true}`,                                                   // raised before versions were recorded
+		`{"approve":true,"version":` + v + `}`,                               // the hit not accepted
+		`{"approve":true,"version":` + v + `9,"overrule":"screening_hit"}`,   // another version
+		`{"approve":true,"version":` + v + `,"overrule":"screening_manual"}`, // an answer never shown
+		`{"approve":false,"version":` + v + `,"overrule":"screening_hit"}`,   // a rejection overruling
+		`{"approve":true,"version":` + v + `,"overrule":"anything"}`,         // not an answer
+	} {
+		approver := id.V7{}.New()
+		req := e.approved(t, "kyc.manual", k.ID.String(), e.staff, approver, bad)
+		if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), []byte(bad)); !permanent(err) || e.tier(t) != domain.Tier0 {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+	for _, bad := range []string{`{"approve":true}`, `{"approve":false,"version":1,"overrule":"screening_hit"}`, `{"approve":true,"version":1,"overrule":"anything"}`} {
+		if err := e.svc.ValidateManual(k.ID.String(), []byte(bad)); err == nil {
+			t.Errorf("shape accepted: %s", bad)
+		}
+	}
+	req, approver, payload := e.ask(t, k.ID, true, "screening_hit")
+	e.scr.clear = false
+	if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); err != nil || e.tier(t) != domain.Tier1 {
+		t.Fatalf("accepted knowingly: %v", err)
+	}
+}
+
+// A request has one outcome, whichever of two concurrent runs gets there first: the database
+// refuses a decision by a request already refused.
+func TestARefusedRequestCannotAlsoDecideTheCase(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Review, Reason: "address_unverified"}
+	k, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	e.scr.clear = false
+	req, approver, payload := e.ask(t, k.ID, true, "")
+	if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); !permanent(err) {
+		t.Fatalf("not refused: %v", err)
+	}
+	k, _, _ = e.st.GetCase(ctx, k.ID)
+	next, err := k.Decide(true, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = e.st.SaveCase(ctx, k, next, app.Event{Party: k.Party, Case: &k.ID, RequestID: &req, Actor: &approver, Action: "approved", Detail: "manual", At: time.Now()}, domain.Tier1)
+	if err == nil || e.tier(t) != domain.Tier0 {
+		t.Fatalf("the refused request decided the case: %v", err)
+	}
+}
+
+// A case in review for one screening answer can be approved by accepting the other, once shown.
+func TestEitherShownScreeningAnswerCanBeAccepted(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Review, Reason: "screening_manual"}
+	k, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	e.scr.clear = false // screening now wired, and it finds a match
+	req, approver, payload := e.ask(t, k.ID, true, "screening_manual")
+	if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); !permanent(err) {
+		t.Fatalf("not refused: %v", err)
+	}
+	req, approver, payload = e.ask(t, k.ID, true, "screening_hit")
+	if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); err != nil || e.tier(t) != domain.Tier1 {
+		t.Fatalf("accepted knowingly: %v", err)
+	}
+}
+
+// After a refusal, approving means accepting exactly that refusal, while it is recent: a plain
+// request asking the lists again, or an old acceptance, gets nowhere.
+func TestOnlyTheLatestRecentRefusalCanBeAccepted(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Review, Reason: "address_unverified"}
+	k, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	e.scr.clear = false
+	req, approver, payload := e.ask(t, k.ID, true, "")
+	if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); !errors.Is(err, app.ErrScreeningHit) {
+		t.Fatalf("not refused: %v", err)
+	}
+	// Screening now says clear, but the refusal stands until accepted.
+	e.scr.clear = true
+	if _, err := e.svc.RequestManualDecision(ctx, e.staff, k.ID, true, "", "r"); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("asked the lists again: %v", err)
+	}
+	// An acceptance raised now, applied after the refusal went stale, is refused.
+	old, oldApprover, oldPayload := e.ask(t, k.ID, true, "screening_hit")
+	e.clk.Advance(73 * time.Hour)
+	if err := e.svc.ApplyManual(ctx, old, oldApprover, k.ID.String(), oldPayload); !errors.Is(err, app.ErrStaleApproval) || e.tier(t) != domain.Tier0 {
+		t.Fatalf("a stale refusal was accepted: %v", err)
+	}
+	// Gone stale, the refusal no longer binds: a plain approval is screened afresh.
+	req, approver, payload = e.ask(t, k.ID, true, "")
+	if err := e.svc.ApplyManual(ctx, req, approver, k.ID.String(), payload); err != nil || e.tier(t) != domain.Tier1 {
+		t.Fatalf("after the refusal went stale: %v", err)
+	}
+}
+
+// A refusal makes every other request raised before it stale, so one decided concurrently cannot
+// approve past an answer it never accepted.
+func TestARefusalStalesOtherPendingRequests(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Review, Reason: "address_unverified"}
+	k, _ := e.svc.Submit(ctx, e.party, domain.Tier1, sub1)
+	r1, a1, p1 := e.ask(t, k.ID, true, "")
+	e.scr.clear = false
+	if err := e.svc.ApplyManual(ctx, r1, a1, k.ID.String(), p1); !errors.Is(err, app.ErrScreeningHit) {
+		t.Fatalf("not refused: %v", err)
+	}
+	// Retried, the refused request reports why.
+	e.scr.clear = true
+	if err := e.svc.ApplyManual(ctx, r1, a1, k.ID.String(), p1); !errors.Is(err, app.ErrScreeningHit) {
+		t.Fatalf("retry: %v", err)
+	}
+	// Another request decided on the case as it was before the refusal.
+	a2 := id.V7{}.New()
+	r2 := e.approved(t, "kyc.manual", k.ID.String(), e.staff, a2, string(p1))
+	if err := e.svc.ApplyManual(ctx, r2, a2, k.ID.String(), p1); !errors.Is(err, app.ErrStaleApproval) || e.tier(t) != domain.Tier0 {
+		t.Fatalf("an earlier request approved past the refusal: %v", err)
 	}
 }

@@ -57,7 +57,7 @@ Status after ADR 0005. Closed items stay listed so the history is visible.
 2. ~~Sweep consumer and scheduled job~~ **Closed**: `schedule.Sweep`, metrics, `docs/operations.md`.
 3. ~~Fees as separate ledger legs with reconciliation~~ **Closed**: `Fee`, `plan()` legs, `VerifyLedger`, the `Audit` job.
 4. **Open.** A real provider adapter that passes `providertest` against the provider's sandbox, with claim keys verified to be honoured as idempotency keys by that provider. The HTTP adapter kit and `Reference` dialect exist; no vendor dialect does.
-5. **Open.** Owner confirmation of the interpretation of "IEEE standards" (ADR 0003) and the scope decisions in ADR 0002.
+5. **Open.** The scope decisions in ADR 0002. (The response standards are IETF, confirmed 2026-12-10, ADR 0003.)
 6. ~~Provider identity on events~~ **Closed**: the webhook stamps `ProviderEvent.Provider` from the verifying endpoint; a mismatch is `ErrProviderMismatch`.
 7. ~~Sweep fairness~~ **Closed**: `checked_at` backoff, keyset paging, `MarkChecked`.
 8. ~~Contradicting synchronous answers~~ **Closed**: `record` raises `ErrConflictingOutcome`.

@@ -3,10 +3,12 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/kwegofx/kwegofx/internal/compliance/domain"
@@ -22,15 +24,28 @@ var (
 	ErrNotBlocked = errors.New("compliance: the party is not blocked")
 	// ErrScreeningManual is what a Screener returns when it cannot screen this party and a person must.
 	ErrScreeningManual = errors.New("compliance: screening for this party is manual")
+	// ErrScreeningHit refuses a hand approval: the lists name this party and no reviewer was told.
+	// It is recorded as a case event, so a new request is made knowing it.
+	ErrScreeningHit     error = screeningRefusal{"screening_hit"}
+	errScreeningUnshown error = screeningRefusal{"screening_manual"}
 )
 
 // staleApproval is permanent: the approval was for an earlier block and must not lift this one.
 type staleApproval struct{}
 
 func (staleApproval) Error() string {
-	return "compliance: the approval was raised against an earlier block"
+	return "compliance: the approval was raised against an earlier state of what it decides"
 }
 func (staleApproval) Permanent() bool { return true }
+
+// screeningRefusal is permanent: asking the lists again must not be how an approval gets
+// through. reason is the overrule a new request would need.
+type screeningRefusal struct{ reason string }
+
+func (r screeningRefusal) Error() string {
+	return "compliance: " + r.reason + ": ask again, knowing it"
+}
+func (screeningRefusal) Permanent() bool { return true }
 
 // ErrStaleApproval is what a Store returns for an unblock whose marker no longer matches.
 var ErrStaleApproval error = staleApproval{}
@@ -49,6 +64,10 @@ const (
 type Result struct {
 	Outcome domain.Outcome
 	Reason  string // a code from the provider, no personal data
+	// Assured is the highest tier a Verified answer actually covers. A provider that only confirmed
+	// who the person is says Tier1; Tier2 needs the document and the address checked too. Zero
+	// means Tier1.
+	Assured domain.Tier
 	// Session and ActionURL are set by hosted providers while Outcome is Pending.
 	Session   string
 	ActionURL string
@@ -123,7 +142,16 @@ type Store interface {
 	BlockMarker(ctx context.Context, party id.ID) (int64, error)
 	// RequestApplied reports whether a decision carried by this approval request already took effect.
 	RequestApplied(ctx context.Context, requestID id.ID) (bool, error)
+	// RequestRefused returns why screening refused this approval request, or "" if it did not.
+	RequestRefused(ctx context.Context, requestID id.ID) (string, error)
+	// RecordRefusal records a screening refusal of a hand approval and moves the case's version,
+	// so every decision raised before it is stale. A repeat for the same request changes nothing.
+	RecordRefusal(ctx context.Context, e Event) error
+	// LatestRefusal is the case's most recent screening refusal of a hand approval; zero Seq if none.
+	LatestRefusal(ctx context.Context, caseID id.ID) (Refusal, error)
 	Submitted(ctx context.Context, limit int) ([]domain.Case, error)
+	// ApprovedCase is the party's approved case of the highest tier, latest first.
+	ApprovedCase(ctx context.Context, party id.ID) (domain.Case, string, error)
 	AddEvent(ctx context.Context, e Event) error
 }
 
@@ -215,7 +243,8 @@ func (s *Service) Process(ctx context.Context, cid id.ID) (domain.Case, error) {
 		return domain.Case{}, err
 	}
 	outcome, reason := domain.Verified, ""
-	if !c.IdentityVerified {
+	assured := c.AssuredTier
+	if assured == 0 {
 		res, err := s.kyc.Verify(ctx, VerifyRequest{Ref: c.ProviderRef, Target: c.Target, Sub: sub, Session: c.ProviderSession})
 		if err != nil {
 			return domain.Case{}, err
@@ -227,6 +256,7 @@ func (s *Service) Process(ctx context.Context, cid id.ID) (domain.Case, error) {
 			return s.keepWaiting(ctx, c, res)
 		}
 		outcome, reason = res.Outcome, res.Reason
+		assured = max(res.Assured, domain.Tier1)
 		if reason != "" && !reasonRe.MatchString(reason) {
 			reason = "unrecognised_reason" // provider text is never stored; only a short code is
 		}
@@ -244,19 +274,19 @@ func (s *Service) Process(ctx context.Context, cid id.ID) (domain.Case, error) {
 		case errors.Is(serr, ErrScreeningManual):
 			outcome, reason = domain.Review, "screening_manual"
 		case serr != nil:
-			if !c.IdentityVerified {
+			if c.AssuredTier == 0 {
 				// Remember the identity answer so retries only repeat screening, not the paid
 				// provider lookup. Best effort: if this save loses, the next sweep asks again.
-				c.IdentityVerified = true
+				c.AssuredTier = assured // the reason code is not kept: a retry says only that a person is needed
 				_ = s.store.SaveProgress(ctx, c)
 			}
 			return domain.Case{}, serr
 		case !clear:
 			outcome, reason = domain.Review, "screening_hit"
-		case c.Target >= domain.Tier2:
-			// The providers confirm who the person is, not the Tier 2 document number or address
-			// the customer typed, so a person checks those before the higher tier.
-			outcome, reason = domain.Review, "tier_two_manual_check"
+		case assured < c.Target:
+			// The provider's checks stop short of the tier asked for (for Tier 2: no document and
+			// address verification configured), so a person checks the rest.
+			outcome, reason = domain.Review, cmp.Or(reason, "tier_two_manual_check") // the provider may say why
 		}
 	}
 	now := s.clk.Now()
@@ -336,6 +366,34 @@ func (s *Service) Standing(ctx context.Context, party id.ID) (Standing, error) {
 	return s.store.Standing(ctx, party)
 }
 
+// Identity is what verification established about a party, for a use that has to pass it to a
+// provider. It is personal data: never log it.
+type Identity struct {
+	FullName, DateOfBirth, Country, DocumentType, DocumentNumber, Address string
+}
+
+// VerifiedIdentity opens the details of the party's best approved case, and records why before
+// revealing them. domain.ErrNotFound when nothing is approved.
+func (s *Service) VerifiedIdentity(ctx context.Context, party id.ID, purpose string) (Identity, error) {
+	c, sealed, err := s.store.ApprovedCase(ctx, party)
+	if err != nil {
+		return Identity{}, err
+	}
+	raw, err := s.sealer.Open(sealed, aad(c.ID))
+	if err != nil {
+		return Identity{}, err
+	}
+	var sub domain.Submission
+	if err := json.Unmarshal(raw, &sub); err != nil {
+		return Identity{}, err
+	}
+	if err := s.store.AddEvent(ctx, Event{Party: party, Case: &c.ID, Action: "pii_viewed", Detail: purpose, At: s.clk.Now()}); err != nil {
+		return Identity{}, err
+	}
+	return Identity{FullName: sub.FullName, DateOfBirth: sub.DateOfBirth, Country: sub.Country,
+		DocumentType: sub.DocumentType, DocumentNumber: sub.DocumentNumber, Address: sub.Address}, nil
+}
+
 // Review shows a reviewer the submitted details, and records that they looked.
 func (s *Service) Review(ctx context.Context, actor, cid id.ID) (domain.Submission, error) {
 	if err := s.auth.Can(ctx, actor, PermReview); err != nil {
@@ -357,13 +415,35 @@ func (s *Service) Review(ctx context.Context, actor, cid id.ID) (domain.Submissi
 	return sub, json.Unmarshal(raw, &sub)
 }
 
-type manualPayload struct {
-	Approve bool `json:"approve"`
+// Refusal is a recorded screening refusal of a hand approval.
+type Refusal struct {
+	Seq    int64
+	Reason string
+	At     time.Time
 }
 
+// refusalShelfLife: an accepted refusal says what screening answered then. Older, the answer
+// may be about a different listing, so it must be shown again.
+const refusalShelfLife = 72 * time.Hour
+
+type manualPayload struct {
+	Approve bool `json:"approve"`
+	// Version is the version of the case the two people decided on. Nothing changes a case in
+	// review, so a different version means they decided about something else.
+	Version int64 `json:"version"`
+	// Overrule names the screening answer the two people accept for an approval: "screening_hit"
+	// (they judge the match false) or "screening_manual" (they screened the party themselves).
+	Overrule string `json:"overrule,omitempty"`
+	// Refusal is the recorded refusal whose answer is accepted; 0 when it is the case's reason.
+	Refusal int64 `json:"refusal,omitempty"`
+}
+
+var overrules = []string{"screening_hit", "screening_manual"}
+
 // RequestManualDecision asks for a case in review to be approved or rejected; a different person
-// with the decide permission must agree.
-func (s *Service) RequestManualDecision(ctx context.Context, actor, cid id.ID, approve bool, reason string) (id.ID, error) {
+// with the decide permission must agree. overrule is empty unless the approvers accept a
+// screening answer they have been shown, see manualPayload.
+func (s *Service) RequestManualDecision(ctx context.Context, actor, cid id.ID, approve bool, overrule, reason string) (id.ID, error) {
 	if err := s.auth.Can(ctx, actor, PermManualRequest); err != nil {
 		return id.ID{}, ErrForbidden
 	}
@@ -374,20 +454,106 @@ func (s *Service) RequestManualDecision(ctx context.Context, actor, cid id.ID, a
 	if c.Status != domain.ManualReview {
 		return id.ID{}, domain.ErrNotReviewable
 	}
-	b, _ := json.Marshal(manualPayload{Approve: approve})
+	p := manualPayload{Approve: approve, Version: c.Version, Overrule: overrule}
+	if overrule != "" {
+		latest, err := s.store.LatestRefusal(ctx, cid)
+		if err != nil {
+			return id.ID{}, err
+		}
+		if latest.Reason == overrule && s.fresh(latest) {
+			p.Refusal = latest.Seq // the answer accepted is the one shown
+		}
+	}
+	if err := s.admissible(ctx, c, p); errors.Is(err, ErrStaleApproval) {
+		return id.ID{}, domain.ErrInvalid
+	} else if err != nil {
+		return id.ID{}, err
+	}
+	b, _ := json.Marshal(p)
 	return s.appr.Request(ctx, actor, KindManual, cid.String(), b, reason)
 }
 
-// ValidateManual is the approval kind's request-time check.
+// ValidateManual is the approval kind's request-time check of shape. What the payload may do to
+// a case is decided by admissible, when it is applied.
 func (s *Service) ValidateManual(subject string, raw []byte) error {
 	var p manualPayload
-	if _, err := id.Parse(subject); err != nil || json.Unmarshal(raw, &p) != nil {
+	if _, err := id.Parse(subject); err != nil || json.Unmarshal(raw, &p) != nil || p.Version <= 0 {
+		return domain.ErrInvalid
+	}
+	if p.Refusal < 0 || (p.Overrule != "" && (!p.Approve || !slices.Contains(overrules, p.Overrule))) || (p.Refusal > 0 && p.Overrule == "") {
 		return domain.ErrInvalid
 	}
 	return nil
 }
 
-// ApplyManual runs after the second person agreed. Idempotent: a case already decided is left alone.
+// admissible holds every rule on what a decision may do to a case, wherever it was raised: the
+// case is in review at the version decided on, and an approval accepts exactly the screening
+// answer last shown, if any: the latest recent refusal, else the case's own screening reason.
+// So asking the lists again never gets past an answer shown, and an old acceptance never covers
+// a newer answer.
+func (s *Service) admissible(ctx context.Context, c domain.Case, p manualPayload) error {
+	if c.Status != domain.ManualReview || p.Version != c.Version {
+		return ErrStaleApproval
+	}
+	if !p.Approve {
+		if p.Overrule != "" || p.Refusal != 0 {
+			return ErrStaleApproval
+		}
+		return nil
+	}
+	latest, err := s.store.LatestRefusal(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case latest.Seq > 0 && s.fresh(latest):
+		if p.Refusal != latest.Seq || p.Overrule != latest.Reason {
+			return ErrStaleApproval
+		}
+	case slices.Contains(overrules, c.Reason):
+		if p.Overrule != c.Reason || p.Refusal != 0 {
+			return ErrStaleApproval
+		}
+	case p.Overrule != "" || p.Refusal != 0:
+		return ErrStaleApproval // accepts an answer nobody was shown
+	}
+	return nil
+}
+
+// fresh reports whether a refusal is recent enough to be accepted. A stale one no longer binds:
+// the case's own reason does, and screening is asked again at application.
+func (s *Service) fresh(r Refusal) bool { return s.clk.Now().Sub(r.At) <= refusalShelfLife }
+
+// screenForApproval asks screening before any hand approval: a case can reach review before
+// screening ran, or before a listing. Only the answer the approvers said they accept passes;
+// unwired or failing screening approves no one.
+func (s *Service) screenForApproval(ctx context.Context, c domain.Case, sealed, overrule string) error {
+	raw, err := s.sealer.Open(sealed, aad(c.ID))
+	if err != nil {
+		return err
+	}
+	var sub domain.Submission
+	if err := json.Unmarshal(raw, &sub); err != nil {
+		return err
+	}
+	clear, err := s.screen.Screen(ctx, c.ProviderRef, sub)
+	switch {
+	case errors.Is(err, ErrScreeningManual):
+		if overrule != "screening_manual" {
+			return errScreeningUnshown
+		}
+	case err != nil:
+		return err
+	case !clear:
+		if overrule != "screening_hit" {
+			return ErrScreeningHit
+		}
+	}
+	return nil
+}
+
+// ApplyManual runs after the second person agreed. Idempotent: applying the same request again
+// once it took effect is a no-op.
 func (s *Service) ApplyManual(ctx context.Context, requestID, approver id.ID, subject string, raw []byte) error {
 	cid, err := id.Parse(subject)
 	if err != nil {
@@ -397,25 +563,87 @@ func (s *Service) ApplyManual(ctx context.Context, requestID, approver id.ID, su
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return domain.ErrInvalid
 	}
-	c, _, err := s.store.GetCase(ctx, cid)
+	c, sealed, err := s.store.GetCase(ctx, cid)
 	if err != nil {
+		return err
+	}
+	// Decided already: done if by this request, otherwise this one decided something else.
+	decided := func() error {
+		applied, err := s.store.RequestApplied(ctx, requestID)
+		if err != nil {
+			return err
+		}
+		if !applied {
+			return ErrStaleApproval
+		}
+		return nil
+	}
+	if c.Status == domain.Approved || c.Status == domain.Rejected {
+		return decided()
+	}
+	// Refused once, refused for good: asking the lists again must not be how it gets through.
+	if reason, err := s.store.RequestRefused(ctx, requestID); err != nil {
+		return err
+	} else if reason != "" {
+		return screeningRefusal{reason}
+	}
+	if err := s.admissible(ctx, c, p); err != nil {
 		return err
 	}
 	now := s.clk.Now()
 	next, err := c.Decide(p.Approve, now)
 	if err != nil {
-		if c.Status == domain.Approved || c.Status == domain.Rejected {
-			return nil // already decided (a retry); nothing to do
-		}
 		return err
 	}
 	action, raise := "rejected", domain.Tier0
 	if p.Approve {
+		err := s.screenForApproval(ctx, c, sealed, p.Overrule)
+		var refused screeningRefusal
+		if errors.As(err, &refused) {
+			// Show the reviewers, without replacing the case's own reason (still outstanding), so
+			// a new request can accept it. If this write fails the request still ends here, but a
+			// concurrent run of it is not stopped: its own screening answer is then the outcome.
+			save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if aerr := s.store.RecordRefusal(save, Event{Party: c.Party, Case: &cid, RequestID: &requestID, Actor: &approver, Action: "approval_refused", Detail: refused.reason, At: now}); aerr != nil {
+				if applied, _ := s.store.RequestApplied(save, requestID); applied {
+					return nil // a concurrent run of this request decided the case
+				}
+				return errors.Join(err, aerr)
+			}
+			// A request has one outcome (the database holds it): if a concurrent run of this
+			// request decided the case first, that is what happened.
+			if applied, aerr := s.store.RequestApplied(save, requestID); aerr != nil {
+				return aerr // retried: the retry finds out what happened
+			} else if applied {
+				return nil
+			}
+		}
+		if err != nil {
+			return err
+		}
 		action, raise = "approved", c.Target
 	}
-	err = s.store.SaveCase(ctx, c, next, Event{Party: c.Party, Case: &cid, RequestID: &requestID, Actor: &approver, Action: action, Detail: "manual", At: now}, raise)
+	detail := "manual"
+	if p.Overrule != "" {
+		detail = "manual_" + p.Overrule // the trail shows a screening answer was accepted
+	}
+	err = s.store.SaveCase(ctx, c, next, Event{Party: c.Party, Case: &cid, RequestID: &requestID, Actor: &approver, Action: action, Detail: detail, At: now}, raise)
+	if err != nil && !errors.Is(err, domain.ErrConcurrent) {
+		// A concurrent run of this request may have been refused: the database then refuses
+		// this outcome, and the refusal is the answer.
+		if reason, rerr := s.store.RequestRefused(ctx, requestID); rerr == nil && reason != "" {
+			return screeningRefusal{reason}
+		}
+	}
 	if errors.Is(err, domain.ErrConcurrent) {
-		return nil
+		got, _, gerr := s.store.GetCase(ctx, cid)
+		if gerr != nil {
+			return errors.Join(err, gerr)
+		}
+		if got.Status == domain.Approved || got.Status == domain.Rejected {
+			return decided()
+		}
 	}
 	return err
 }

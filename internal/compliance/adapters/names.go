@@ -2,6 +2,7 @@
 package adapters
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
@@ -75,6 +76,44 @@ func NamesMatch(fullName string, providerComponents []string) bool {
 			if a != b {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// SameDocument compares document numbers ignoring case, spaces and punctuation. Empty never matches.
+func SameDocument(typed, verified string) bool {
+	clean := func(v string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				return unicode.ToUpper(r)
+			}
+			return -1
+		}, v)
+	}
+	a := clean(typed)
+	return a != "" && a == clean(verified)
+}
+
+// subUnits are words after which a number names a part of a building.
+var subUnits = []string{"flat", "unit", "apartment", "apt", "suite", "block", "shop", "room", "office"}
+
+// AddressMatches is deliberately strict: the typed address must be street level (at least three
+// words, one holding a number) and appear in the verified address as one run of words, so a house
+// number cannot be borrowed from a block or flat elsewhere in it. Anything looser ("1 Example
+// Street" against "12 Example Close") goes to a person.
+func AddressMatches(typed, verified string) bool {
+	words := func(v string) []string {
+		return strings.FieldsFunc(strings.ToLower(v), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	}
+	have, want := words(verified), words(typed)
+	if len(want) < 3 || !slices.ContainsFunc(want, func(w string) bool { return strings.IndexFunc(w, unicode.IsDigit) >= 0 }) {
+		return false
+	}
+	for i := 0; i+len(want) <= len(have); i++ {
+		// "Flat 5, Park Road" is not "5 Park Road".
+		if slices.Equal(have[i:i+len(want)], want) && (i == 0 || !slices.Contains(subUnits, have[i-1])) {
+			return true
 		}
 	}
 	return false
