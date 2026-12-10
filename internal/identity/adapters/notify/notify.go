@@ -81,6 +81,9 @@ func (o Outbox) SendAccountExists(ctx context.Context, to string) error {
 // codes live ten minutes, so a message that long undelivered is dead, not late.
 const MaxAttempts = 8
 
+// sendTimeout bounds one delivery. It stays under the worker's shutdown grace.
+const sendTimeout = 30 * time.Second
+
 // Relay delivers queued messages. A failed one is retried with exponential backoff (1m, 2m, 4m, ...
 // capped at 1h) up to MaxAttempts, after which the message is dropped and its payload blanked.
 type Relay struct {
@@ -104,6 +107,11 @@ func (r Relay) Pass(ctx context.Context) (sent, failed int, err error) {
 		return 0, 0, err
 	}
 	for _, m := range msgs {
+		// Shutdown or the job's deadline: start nothing more. Untried messages keep their
+		// attempts and become due again when the claim's lease ends.
+		if err := ctx.Err(); err != nil {
+			return sent, failed, err
+		}
 		if m.Attempts >= MaxAttempts {
 			// Undeliverable for hours (and any code it carries expired long ago): stop holding the
 			// address, blank the payload and report it once.
@@ -119,7 +127,12 @@ func (r Relay) Pass(ctx context.Context) (sent, failed int, err error) {
 			failed++
 			continue
 		}
-		if derr := r.deliver(ctx, m); derr != nil {
+		// A send in progress is finished, not cut: cutting it after the vendor accepted it
+		// would send the same SMS or email again.
+		dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+		derr := r.deliver(dctx, m)
+		dcancel()
+		if derr != nil {
 			if errors.Is(derr, ErrUndeliverable) { // refused for good: drop it now, nothing to retry
 				wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				e := r.Store.Done(wctx, m.ID, r.Clock.Now())
@@ -150,7 +163,7 @@ func (r Relay) Pass(ctx context.Context) (sent, failed int, err error) {
 			continue
 		}
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		derr := r.Store.Done(wctx, m.ID, r.Clock.Now())
+		derr = r.Store.Done(wctx, m.ID, r.Clock.Now())
 		cancel()
 		if derr != nil {
 			return sent, failed, derr

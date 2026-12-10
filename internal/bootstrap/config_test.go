@@ -193,3 +193,15 @@ func TestVendorConfigGroupsAreAllOrNothingAndNeverEchoSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestShutdownTimingDefaultsAndBounds(t *testing.T) {
+	c, err := bootstrap.LoadConfig(env(map[string]string{"KWEGO_DATABASE_URL": "x"}))
+	if err != nil || c.ShutdownDrain != 0 || c.ShutdownGrace != 30*time.Second {
+		t.Fatalf("%v %v %v", c.ShutdownDrain, c.ShutdownGrace, err)
+	}
+	for k, v := range map[string]string{"KWEGO_SHUTDOWN_GRACE": "500ms", "KWEGO_SHUTDOWN_DRAIN": "-1s"} {
+		if _, err := bootstrap.LoadConfig(env(map[string]string{"KWEGO_DATABASE_URL": "x", k: v})); err == nil {
+			t.Fatalf("%s=%s accepted", k, v)
+		}
+	}
+}

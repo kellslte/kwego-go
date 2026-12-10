@@ -15,12 +15,17 @@ import (
 
 	"github.com/kwegofx/kwegofx/internal/bootstrap"
 	"github.com/kwegofx/kwegofx/internal/platform/clock"
+	"github.com/kwegofx/kwegofx/internal/platform/logging"
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(log); err != nil {
+	log, closeLog := logging.MustOpen("provision", os.Stdout)
+	err := run(log)
+	if err != nil {
 		log.Error("provision failed", "err", err)
+	}
+	_ = closeLog()
+	if err != nil {
 		os.Exit(1)
 	}
 }

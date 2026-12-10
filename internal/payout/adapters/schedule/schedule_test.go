@@ -45,6 +45,28 @@ func (r *repo) List(_ context.Context, f app.ListFilter) ([]domain.Payout, error
 	return nil, nil
 }
 
+// Review finding: a sweep cut short (timeout or shutdown) must neither report success nor zero
+// the gauges an operator is paged on.
+func TestACutShortSweepKeepsTheGaugesAndIsNotASuccess(t *testing.T) {
+	gbp, _ := money.NewCurrency("GBP", 2)
+	p, _ := domain.New(id.V7{}.New(), id.V7{}.New(), id.V7{}.New(), id.V7{}.New(), money.New(100, gbp), money.New(0, gbp), "fake", time.Now())
+	p.ReturnRoute = domain.Parked
+	svc := app.NewService(app.Deps{Repo: &repo{rows: []domain.Payout{p}}, Providers: fake.Registry{}, Clock: clock.System{}, IDs: id.V7{}})
+	m := metrics.New()
+	job := schedule.Sweep(svc, m, time.Second)
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := job.Run(cctx); err == nil {
+		t.Fatal("a cut-short sweep reported success")
+	}
+	if txt := m.Text(); !strings.Contains(txt, "payout_parked 1") || !strings.Contains(txt, "payout_sweep_errors_total 0") {
+		t.Fatalf("the cut-short pass changed what operators see:\n%s", txt)
+	}
+}
+
 func TestSweepJobExportsWhatNeedsAHuman(t *testing.T) {
 	gbp, _ := money.NewCurrency("GBP", 2)
 	p, _ := domain.New(id.V7{}.New(), id.V7{}.New(), id.V7{}.New(), id.V7{}.New(), money.New(100, gbp), money.New(0, gbp), "fake", time.Now())

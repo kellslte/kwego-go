@@ -94,6 +94,35 @@ func NewService(d Deps) *Service {
 	return &Service{d: d}
 }
 
+// DetachedStepBound is the longest a sweep's submit keeps running after its context is
+// cancelled: the claim write, the provider call, the outcome record and the sweep's re-read
+// of the result, each on its own bounded context. A graceful stop must wait at least this
+// long, or it abandons a call whose outcome is then left for the stale-submitting sweep.
+func (s *Service) DetachedStepBound() time.Duration {
+	return 3*s.d.Config.RecordTimeout + s.d.Config.SubmitTimeout
+}
+
+// detachedError marks a failure from work that runs on a detached context (the claim, the
+// outcome record, ledger journals, the sweep's re-read). Such a failure is real even when the
+// caller's context has ended meanwhile; any other error after that is just the cut. The message
+// and errors.Is behaviour are those of the wrapped error.
+type detachedError struct{ error }
+
+func (e detachedError) Unwrap() error { return e.error }
+
+func detachedFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return detachedError{err}
+}
+
+// cutShort reports whether err is only the consequence of ctx ending.
+func cutShort(ctx context.Context, err error) bool {
+	_, real := errors.AsType[detachedError](err)
+	return ctx.Err() != nil && !real
+}
+
 // MaxPageSize is the largest page a Repository.List must honour.
 const MaxPageSize = 1000
 
@@ -206,7 +235,7 @@ func (s *Service) RequestPayout(ctx context.Context, party, quote id.ID) (domain
 // replayed journal succeeds rather than being refused, so a refusal is never
 // issued for a payout whose funds are already reserved. A holder that crashes
 // leaves `reserving`; after StaleReserving the sweeper reclaims it.
-func (s *Service) reserve(ctx context.Context, p domain.Payout) (domain.Payout, error) {
+func (s *Service) reserve(ctx context.Context, p domain.Payout) (_ domain.Payout, err error) {
 	var claim func(domain.Payout) (domain.Payout, error)
 	switch p.State {
 	case domain.Rejected:
@@ -242,6 +271,7 @@ func (s *Service) reserve(ctx context.Context, p domain.Payout) (domain.Payout, 
 
 	wctx, cancel := s.detached(ctx) // the ledger call and the writes after it must outlive the request
 	defer cancel()
+	defer func() { err = detachedFailure(err) }()
 	fenced := func(f func(domain.Payout, time.Time) (domain.Payout, error)) func(domain.Payout) (domain.Payout, error) {
 		return func(c domain.Payout) (domain.Payout, error) {
 			if c.Version != held.Version {
@@ -394,7 +424,7 @@ func (s *Service) SubmitPayout(ctx context.Context, payout id.ID) error {
 		return nil // another worker holds the claim
 	}
 	if err != nil {
-		return err
+		return detachedError{err}
 	}
 
 	res := s.callProvider(ctx, prov, claimed, b.Destination)
@@ -442,15 +472,15 @@ func (s *Service) record(ctx context.Context, payout id.ID, res SubmitResult) er
 		// contradict each other a human must see it.
 		cur, gerr := s.d.Repo.Get(rctx, payout)
 		if gerr != nil {
-			return gerr
+			return detachedError{gerr}
 		}
 		if contradicts(res.Outcome, cur.State) {
 			s.d.Log.Error("provider reply contradicts recorded state", "payout", payout, "state", cur.State)
-			return ErrConflictingOutcome
+			return detachedError{ErrConflictingOutcome}
 		}
 		return nil
 	case err != nil:
-		return err // stays `submitting`; the sweeper reconciles it
+		return detachedError{err} // stays `submitting`; the sweeper reconciles it
 	}
 	if res.Outcome == Rejected {
 		return s.Reverse(ctx, payout)
@@ -520,7 +550,7 @@ func (s *Service) finishIfState(ctx context.Context, payout id.ID, want ...domai
 
 // finishLedger posts the journal that a settled, released or reversed payout
 // still owes, then marks it done. Safe to call any number of times.
-func (s *Service) finishLedger(ctx context.Context, payout id.ID) error {
+func (s *Service) finishLedger(ctx context.Context, payout id.ID) (ferr error) {
 	p, err := s.d.Repo.Get(ctx, payout)
 	if err != nil {
 		return err
@@ -530,6 +560,7 @@ func (s *Service) finishLedger(ctx context.Context, payout id.ID) error {
 	}
 	ctx, cancel := s.detached(ctx) // the state change already happened: finish the journal even if the caller is gone
 	defer cancel()
+	defer func() { ferr = detachedFailure(ferr) }()
 	switch p.State {
 	case domain.Settled:
 		err = s.d.Ledger.Settle(ctx, s.ref(p))
@@ -674,8 +705,15 @@ func (s *Service) Reconcile(ctx context.Context, payout id.ID) (bool, error) {
 	lctx, cancel := context.WithTimeout(ctx, s.d.Config.SubmitTimeout)
 	defer cancel()
 	res, err := prov.Lookup(lctx, p.ClaimKey)
-	if cerr := s.d.Repo.MarkChecked(context.WithoutCancel(ctx), p.ID, s.d.Clock.Now()); cerr != nil {
-		s.d.Log.Warn("could not record lookup time", "payout", p.ID, "err", cerr)
+	// A lookup cut by our own shutdown asked nothing: do not back the payout off as if the
+	// provider had been consulted. A lookup cut by the job's deadline still backs off, so one
+	// hanging payout cannot use up every pass.
+	if err == nil || !errors.Is(ctx.Err(), context.Canceled) {
+		mctx, mcancel := s.detached(ctx) // bounded: a stuck database must not hold a shutdown open
+		defer mcancel()
+		if cerr := s.d.Repo.MarkChecked(mctx, p.ID, s.d.Clock.Now()); cerr != nil {
+			s.d.Log.Warn("could not record lookup time", "payout", p.ID, "err", cerr)
+		}
 	}
 	if err != nil {
 		// No answer is not an answer: nothing changes. It is returned so a provider
@@ -721,6 +759,12 @@ type SweepResult struct {
 	Parked                                                   int // payouts whose returned funds sit in suspense: need a staff resolution
 	ResolutionsApplied                                       int // approved staff resolutions the sweeper carried out
 	Errors                                                   int
+	// Interrupted means ctx ended (shutdown or the job's timeout) before the pass finished:
+	// the pass is not a success.
+	Interrupted bool
+	// StuckCounted and ParkedCounted say the matching count ran, so its gauge may be set even
+	// when another step of the pass failed.
+	StuckCounted, ParkedCounted bool
 }
 
 // Sweep finishes work that a crash, an outage or a lost webhook left open.
@@ -736,15 +780,26 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 	step := func(f ListFilter, do func(domain.Payout) (bool, error), count *int) {
 		f.Limit = c.SweepPageSize
 		seen := 0
-		for seen < c.SweepMaxPerStep {
+		for seen < c.SweepMaxPerStep && ctx.Err() == nil { // a shutdown ends the pass quietly
 			ps, err := s.d.Repo.List(ctx, f)
 			if err != nil {
-				r.Errors++
+				if ctx.Err() == nil {
+					r.Errors++
+				}
 				return
 			}
 			for _, p := range ps {
+				if ctx.Err() != nil {
+					return // stop between payouts, not by failing each remaining one
+				}
 				seen++
 				progressed, err := do(p)
+				if err != nil && cutShort(ctx, err) {
+					// Cut by shutdown or the job timeout: not counted, but named, so a payout that
+					// blocks every pass until the deadline can still be found.
+					s.d.Log.Warn("sweep step cut short", "payout", p.ID, "state", p.State, "err", err)
+					return
+				}
 				if err != nil {
 					r.Errors++
 					s.d.Log.Warn("sweep step failed", "payout", p.ID, "state", p.State, "err", err)
@@ -762,6 +817,14 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 	moved := func(p domain.Payout, after domain.Payout, err error) (bool, error) {
 		return after.State != p.State, ignore(err, ErrInsufficientFunds, ErrWalletUnavailable, ErrQuoteExpired)
 	}
+	// reread observes a payout after an action that finished on its own detached contexts: the
+	// pass's ctx may have ended meanwhile, and a finished action must still be counted as one.
+	reread := func(i id.ID) (domain.Payout, error) {
+		rctx, cancel := s.detached(ctx)
+		defer cancel()
+		p, err := s.d.Repo.Get(rctx, i)
+		return p, detachedFailure(err) // the action finished; this read failing is a real error
+	}
 	step(ListFilter{States: []domain.State{domain.Requested}},
 		func(p domain.Payout) (bool, error) { a, err := s.reserve(ctx, p); return moved(p, a, err) }, &r.Resumed)
 	step(ListFilter{States: []domain.State{domain.Reserving}, UpdatedBefore: now.Add(-c.StaleReserving)},
@@ -771,7 +834,7 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 			if err := s.SubmitPayout(ctx, p.ID); err != nil {
 				return false, err
 			}
-			a, err := s.d.Repo.Get(ctx, p.ID)
+			a, err := reread(p.ID)
 			return err == nil && a.State != p.State, err
 		}, &r.Submitted)
 	step(ListFilter{LedgerPending: true},
@@ -779,7 +842,7 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 			if err := s.finishLedger(ctx, p.ID); err != nil {
 				return false, err
 			}
-			a, err := s.d.Repo.Get(ctx, p.ID)
+			a, err := reread(p.ID)
 			return err == nil && a.LedgerDone, err
 		}, &r.LedgerFinished)
 	step(ListFilter{States: []domain.State{domain.Failed}},
@@ -787,7 +850,7 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 			if err := s.Reverse(ctx, p.ID); err != nil {
 				return false, err
 			}
-			a, err := s.d.Repo.Get(ctx, p.ID)
+			a, err := reread(p.ID)
 			return err == nil && a.State == domain.Reversed, err
 		}, &r.Reversed)
 	// Lookups: each payout is asked about at most once per LookupBackoff, so rows that stay
@@ -797,11 +860,19 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 	step(ListFilter{States: []domain.State{domain.Submitting}, UpdatedBefore: now.Add(-c.StaleSubmitting), CheckedBefore: backoff}, reconcile, &r.Reconciled)
 	step(ListFilter{States: []domain.State{domain.Submitted}, UpdatedBefore: now.Add(-c.StaleSubmitted), CheckedBefore: backoff}, reconcile, &r.Reconciled)
 	step(ListFilter{States: []domain.State{domain.Uncertain}, CheckedBefore: backoff}, reconcile, &r.Reconciled)
+	if ctx.Err() != nil {
+		r.Interrupted = true // the counts below would only fail: report the pass as cut short instead
+		return r
+	}
 	// Stuck count covers every uncertain payout past the alert age, looked up or backed off.
 	// It is a COUNT, not a capped scan, so a backlog larger than one pass is still reported in full.
 	if n, err := s.d.Repo.Count(ctx, ListFilter{States: []domain.State{domain.Uncertain}, UpdatedBefore: now.Add(-c.AlertUncertain)}); err != nil {
+		if ctx.Err() != nil {
+			r.Interrupted = true
+			return r
+		}
 		r.Errors++
-	} else if r.StuckUncertain = n; n > 0 {
+	} else if r.StuckUncertain, r.StuckCounted = n, true; n > 0 {
 		s.d.Log.Error("payouts stuck uncertain: need staff reconciliation", "count", n)
 	}
 	// Approved staff resolutions whose application was interrupted.
@@ -809,16 +880,25 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 		// Page with a cursor: resolutions that cannot progress yet (a frozen wallet) must not
 		// crowd out newer ones behind them.
 		var cursor id.ID
-		for seen := 0; seen < c.SweepMaxPerStep; {
+		for seen := 0; seen < c.SweepMaxPerStep && ctx.Err() == nil; {
 			approved, err := s.d.Resolutions.ByStatus(ctx, domain.ResolutionApproved, cursor, c.SweepPageSize)
 			if err != nil {
-				r.Errors++
+				if ctx.Err() == nil {
+					r.Errors++
+				}
 				break
 			}
 			for _, a := range approved {
+				if ctx.Err() != nil {
+					break
+				}
 				seen++
 				cursor = a.ID
 				if err := s.ApplyResolution(ctx, a.ID); err != nil {
+					if cutShort(ctx, err) {
+						s.d.Log.Warn("resolution cut short", "resolution", a.ID, "err", err)
+						break // not a failure; Interrupted is set below
+					}
 					if errors.Is(err, ErrNotResolvable) || errors.Is(err, ErrWalletUnavailable) {
 						continue // voided, or the wallet is still frozen: stays visible through payout_parked, not as a job failure
 					}
@@ -833,10 +913,18 @@ func (s *Service) Sweep(ctx context.Context) SweepResult {
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		r.Interrupted = true
+		return r
+	}
 	// Customer funds in suspense are safe but not yet the customer's: always visible.
 	if n, err := s.d.Repo.Count(ctx, ListFilter{Parked: true}); err != nil {
+		if ctx.Err() != nil {
+			r.Interrupted = true
+			return r
+		}
 		r.Errors++
-	} else if r.Parked = n; n > 0 {
+	} else if r.Parked, r.ParkedCounted = n, true; n > 0 {
 		s.d.Log.Error("returned funds still in suspense: need a staff resolution", "count", n)
 	}
 	return r

@@ -15,6 +15,27 @@ Worker exposes `/metrics` and `/healthz` on `KWEGO_METRICS_ADDR` (loopback only;
 
 Other series: `payout_sweep_progress_total{step}`, `payout_audit_checked`, `job_runs_total`, `job_failures_total`, `job_last_run_duration_seconds`.
 
+## Logs
+
+Every command logs one line per event to stdout in NestJS's layout and to a daily file, Laravel-style:
+
+```
+[Kwego] 4120  - 12/10/2026, 2:05:09 PM   ERROR [worker] job failed job=sweep err="provider timeout" +42ms
+logs/worker-2026-12-10.log:
+[2026-12-10 14:05:09] worker.ERROR: job failed {"job":"sweep","err":"provider timeout"}
+```
+
+`KWEGO_LOG_LEVEL` (debug|info|warn|error), `KWEGO_LOG_FORMAT` (`nest`, or `json` when a shipper parses stdout: the default changed from JSON to `nest`, so set `json` wherever stdout is parsed), `KWEGO_LOG_DIR` (default `logs` in the working directory, `off` to disable: use it on a read-only filesystem), `KWEGO_LOG_DAYS` (files kept per command, default 14, 0 keeps all). Files are mode 0600, one per command per local day; a new file starts with the first line after midnight. When the default directory cannot be created (read-only or unwritable working directory) the process logs to the console only and says so once on stderr; a directory you set explicitly must work or the process refuses to start. In `json` format the file is still written unless `KWEGO_LOG_DIR=off`. If the next day's file cannot be opened, the process says so once on stderr and keeps writing to the previous day's file. Colour is on only when stdout is a terminal and `NO_COLOR` is unset. Give a log line its Nest `[Context]` with `log.With("context", "Name")`.
+
+## Stopping
+
+`api`, `worker` and `sandbox` stop gracefully on SIGTERM or Ctrl-C; a second signal kills at once.
+
+- **api**: `/readyz` starts failing immediately, the server keeps serving for `KWEGO_SHUTDOWN_DRAIN` (set it to your load balancer's deregistration delay, e.g. 5s on Kubernetes), then refuses new connections and gives in-flight requests `KWEGO_SHUTDOWN_GRACE` (default 30s, the api's write timeout). The database pool closes only after that. Exits 1 if the grace ran out with requests still in flight (their connections are cut; waiting for the pool to close is bounded to 5s more).
+- **worker**: no new job run starts, and runs in flight are told to stop at once, so a sweep claims no further payout. A step already made irreversible (a provider call after its claim, and recording its outcome) runs to completion on its own bounded context. The worker waits up to `KWEGO_SHUTDOWN_GRACE` for the runs to return, but never less than a claimed payout's longest detached step (claim write + provider call + record + re-read, plus 5s: 65s at the payout defaults). Runs still going after that are left behind; the worker logs it and exits 1, and the next start (or the stale-submitting sweep) picks their work up. The message relay finishes the send in progress (at most 30s) and starts no other; untried messages go out after their 2-minute lease. `/metrics` stays up until the jobs have stopped.
+
+A request still running at the end of the api's grace is cut; keep `KWEGO_SHUTDOWN_GRACE` at or above the 30s write timeout. Set the orchestrator's kill timeout (`terminationGracePeriodSeconds`) above drain + grace + 5s for the api (bounded pool close) and the worker's effective grace + 10s (metrics shutdown and pool close): at least 75s with the defaults.
+
 ## Webhooks
 
 `POST /webhooks/payouts/{provider}`: 401 bad signature (never retried into effect), 204 applied or ignored, 202 unknown payout / provider mismatch / conflicting outcome (logged, not retried), 500 transient (provider retries). Rotate a secret by listing old and new in `KWEGO_PROVIDER_<NAME>_WEBHOOK_SECRETS`, then removing the old.

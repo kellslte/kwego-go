@@ -24,8 +24,12 @@ import (
 func Sweep(svc *app.Service, m *metrics.Registry, every time.Duration) jobs.Job {
 	return jobs.Job{Name: "payout_sweep", Every: every, Timeout: 5 * every, Run: func(ctx context.Context) error {
 		r := svc.Sweep(ctx)
-		if r.Errors == 0 { // a cut-short sweep never reached its counting steps: keep the last known value rather than report 0
+		// Each gauge moves only when its count ran: a pass that never reached it keeps the last
+		// known value rather than report 0, and one failing payout does not freeze either gauge.
+		if r.StuckCounted {
 			m.Set("payout_stuck_uncertain", float64(r.StuckUncertain))
+		}
+		if r.ParkedCounted {
 			m.Set("payout_parked", float64(r.Parked))
 		}
 		for step, n := range map[string]int{
@@ -37,6 +41,11 @@ func Sweep(svc *app.Service, m *metrics.Registry, every time.Duration) jobs.Job 
 		m.Add("payout_sweep_errors_total", float64(r.Errors))
 		if r.Errors > 0 {
 			return fmt.Errorf("sweep: %d steps failed", r.Errors)
+		}
+		if r.Interrupted {
+			// Never a success: a sweep that always times out must trip the stale-success alert.
+			// (On shutdown the runner sees its own cancellation and does not count this as a failure.)
+			return fmt.Errorf("sweep cut short: %w", ctx.Err())
 		}
 		return nil
 	}}

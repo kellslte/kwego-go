@@ -75,6 +75,47 @@ func TestMessagesAreSealedInTheOutboxAndDeliveredLater(t *testing.T) {
 	}
 }
 
+type stoppingSender struct {
+	stop    context.CancelFunc
+	sends   int
+	sendErr error // the send's own context error, read after the shutdown
+}
+
+func (s *stoppingSender) Send(ctx context.Context, _ notify.Message) error {
+	s.sends++
+	s.stop()
+	s.sendErr = ctx.Err()
+	return s.sendErr
+}
+
+func TestShutdownFinishesTheSendInProgressAndLeavesTheRestUntried(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	keys, _ := crypto.NewKeyring(map[string][]byte{"k1": []byte(strings.Repeat("k", 32))}, "k1")
+	store := outbox.New(pool)
+	n := notify.Outbox{Store: store, Keys: keys}
+	for _, to := range []string{"ada@example.com", "bob@example.com"} {
+		if err := n.SendAccountExists(ctx, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	snd := &stoppingSender{stop: cancel}
+	relay := notify.Relay{Store: store, Keys: keys, Sender: snd, Clock: clock.NewFixed(time.Now().UTC().Add(time.Minute))}
+	sent, failed, err := relay.Pass(cctx)
+	if !errors.Is(err, context.Canceled) || sent != 1 || failed != 0 || snd.sends != 1 || snd.sendErr != nil {
+		t.Fatalf("sent=%d failed=%d err=%v sends=%d sendErr=%v", sent, failed, err, snd.sends, snd.sendErr)
+	}
+	var done, untried int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE processed_at IS NOT NULL),
+		count(*) FILTER (WHERE processed_at IS NULL AND attempts = 0) FROM platform.outbox`).Scan(&done, &untried); err != nil {
+		t.Fatal(err)
+	}
+	if done != 1 || untried != 1 {
+		t.Fatalf("done=%d untried=%d", done, untried)
+	}
+}
+
 // A message that can never be delivered is dropped after MaxAttempts and its payload (address and
 // code) is blanked, instead of sitting in the outbox and paging forever.
 func TestUndeliverableMessagesAreDroppedAndBlanked(t *testing.T) {
