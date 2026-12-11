@@ -81,13 +81,7 @@ func BuildFunding(pool *pgxpool.Pool, cfg Config, core *Core, log *slog.Logger, 
 	return &Funding{
 		Service: svc, ledger: led,
 		webhook: &webhook.Handler{Verifier: provider, Notes: svc, Log: log},
-		api: &api.Handler{Funding: svc, Log: log, Authenticate: func(ctx context.Context, token string) (id.ID, error) {
-			p, err := core.Identity.Authenticate(ctx, token)
-			if errors.Is(err, identityapp.ErrSessionInvalid) {
-				return id.ID{}, api.ErrUnauthenticated
-			}
-			return p.Party, err
-		}},
+		api:     &api.Handler{Funding: svc, Log: log, Authenticate: core.authenticate(api.ErrUnauthenticated)},
 	}, nil
 }
 

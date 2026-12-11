@@ -1,0 +1,360 @@
+openapi: 3.1.0
+info:
+  title: KwegoFx customer API
+  version: 0.1.0
+  description: |
+    Conventions are in docs/api-conventions.md. Every POST needs an `Idempotency-Key` header
+    (missing: 400 `idempotency_key_required`). `POST /kyc` stores it: a retry with the same key
+    returns the first case. The others are safe to retry as they are, except:
+    `POST /auth/refresh` must not be blindly retried (a refresh token used twice ends the
+    session; after a lost response, sign in again), and `verify-email` or
+    `password-reset/confirm` answer 422 on a retry after a success (the code is spent; sign in).
+    The key must be printable ASCII, at most 255 characters.
+
+    Errors are RFC 9457 problems (`application/problem+json`); clients switch on `code`. Every
+    operation may also answer 400 `malformed_request`, 413 `payload_too_large` and 500. A 429
+    carries `Retry-After`, the window that refused. Responses are never cached.
+
+    Sign-up, resends and password-reset requests answer 202 whether or not the address is
+    registered, and every code that does not verify is the same 422, so the API cannot be used to
+    find accounts.
+servers:
+  - url: /
+security:
+  - bearer: []
+paths:
+  /auth/register:
+    post:
+      summary: Start a sign-up; a code is emailed. No password yet.
+      security: []
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { $ref: '#/components/requestBodies/Email' }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '202': { description: Accepted, whatever the address }
+        '400': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+  /auth/register/resend:
+    post:
+      summary: Send the sign-up code again
+      security: []
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { $ref: '#/components/requestBodies/Email' }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '202': { description: Accepted, whatever the address }
+        '429': { $ref: '#/components/responses/Problem' }
+  /auth/verify-email:
+    post:
+      summary: Prove the inbox with the code and choose the password; activates the account
+      security: []
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { $ref: '#/components/requestBodies/CodeAndPassword' }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '204': { description: Verified }
+        '422': { description: '`verification_failed`, or `validation_failed` with `/password` `weak_password`', $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+  /auth/login:
+    post:
+      summary: Open a session
+      security: []
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, writeOnly: true }
+                device: { type: string, maxLength: 100, description: Shown in the session list }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '200': { $ref: '#/components/responses/Tokens' }
+        '401': { description: '`invalid_credentials` (unknown address, wrong password and a locked account look the same)', $ref: '#/components/responses/Problem' }
+        '403': { description: '`account_not_active`', $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+  /auth/refresh:
+    post:
+      summary: Rotate the session's tokens. Using a refresh token twice ends the session.
+      security: []
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string, writeOnly: true }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '200': { $ref: '#/components/responses/Tokens' }
+        '401': { $ref: '#/components/responses/Problem' }
+  /auth/logout:
+    post:
+      summary: End the session of the bearer token
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '204': { description: Ended, or already ended }
+  /auth/password-reset:
+    post:
+      summary: Email a reset code
+      security: []
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { $ref: '#/components/requestBodies/Email' }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '202': { description: Accepted, whatever the address }
+        '429': { $ref: '#/components/responses/Problem' }
+  /auth/password-reset/confirm:
+    post:
+      summary: Set a new password with the code; ends every session
+      security: []
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { $ref: '#/components/requestBodies/CodeAndPassword' }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '204': { description: Password changed }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+  /me:
+    get:
+      summary: The signed-in account
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '200':
+          description: The account
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [party_id, email]
+                properties:
+                  party_id: { type: string, format: uuid }
+                  email: { type: string, format: email }
+                  phone: { type: string, description: 'E.164; present once verified' }
+        '401': { $ref: '#/components/responses/Problem' }
+  /me/phone:
+    post:
+      summary: Set the phone number and text it a code
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [phone]
+              properties:
+                phone: { type: string, description: 'E.164, for example +447700900123' }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '202': { description: Code sent }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+  /me/phone/verify:
+    post:
+      summary: Verify the phone number with the code
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '204': { description: Verified }
+        '409': { description: No phone number set, $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+  /kyc:
+    get:
+      summary: Verified tier and the latest verification
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '200':
+          description: Where verification stands
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tier]
+                properties:
+                  tier: { type: integer, minimum: 0, maximum: 2 }
+                  case: { $ref: '#/components/schemas/Case' }
+        '401': { $ref: '#/components/responses/Problem' }
+    post:
+      summary: Submit details for the next tier
+      description: |
+        Tier 1 needs name, date of birth and country (and, in Nigeria, the 11-digit NIN). Tier 2
+        also needs document type, document number and address. A verification may finish later,
+        or on the provider's page at `action_url`; poll `GET /kyc`. Five submissions a day.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_tier, full_name, date_of_birth, country]
+              properties:
+                target_tier: { type: integer, enum: [1, 2] }
+                full_name: { type: string, maxLength: 120 }
+                date_of_birth: { type: string, format: date }
+                country: { type: string, pattern: '^[A-Z]{2}$' }
+                document_type: { type: string }
+                document_number: { type: string, maxLength: 50 }
+                address: { type: string, maxLength: 300 }
+                national_id: { type: string, pattern: '^[0-9]{11}$' }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '202':
+          description: Opened; see `status`
+          headers: { Location: { schema: { type: string, const: /kyc } } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Case' } } }
+        '403': { description: '`account_not_active`', $ref: '#/components/responses/Problem' }
+        '409': { description: '`verification_in_progress` or `tier_not_higher`', $ref: '#/components/responses/Problem' }
+        '422': { description: '`validation_failed`, or `idempotency_key_reused` (the key opened a case for another tier)', $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+  /funding/accounts:
+    get:
+      summary: The party's GBP/EUR receiving accounts
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '200':
+          description: Accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/FundingAccount' } }
+                  page: { type: object, properties: { next_cursor: { type: ['string', 'null'] } } }
+    post:
+      summary: Open the party's receiving account (pilot only); repeat to follow it up
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [street, city, post_code, country, document_country, document_expiry]
+              properties:
+                birth_place: { type: string }
+                street: { type: string, description: 'Part of the verified address, with the house number' }
+                city: { type: string }
+                post_code: { type: string }
+                state: { type: string }
+                country: { type: string, pattern: '^[A-Z]{2}$' }
+                document_country: { type: string, pattern: '^[A-Z]{2}$' }
+                document_expiry: { type: string, format: date }
+      responses:
+        default: { $ref: '#/components/responses/Problem' }
+        '200': { description: Active, content: { application/json: { schema: { $ref: '#/components/schemas/FundingAccount' } } } }
+        '202': { description: Pending, content: { application/json: { schema: { $ref: '#/components/schemas/FundingAccount' } } } }
+        '403': { description: '`not_eligible`', $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { description: '`validation_failed` or `account_refused`', $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, maxLength: 255 }
+  requestBodies:
+    Email:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [email]
+            properties:
+              email: { type: string, format: email }
+    CodeAndPassword:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [email, code, password]
+            properties:
+              email: { type: string, format: email }
+              code: { type: string }
+              password: { type: string, minLength: 12, maxLength: 128, writeOnly: true }
+  responses:
+    Problem:
+      description: RFC 9457 problem
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Tokens:
+      description: A session
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [token_type, access_token, access_expires_at, refresh_token, refresh_expires_at]
+            properties:
+              token_type: { type: string, const: Bearer }
+              access_token: { type: string }
+              access_expires_at: { type: string, format: date-time }
+              refresh_token: { type: string }
+              refresh_expires_at: { type: string, format: date-time }
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              pointer: { type: string }
+              code: { type: string }
+              detail: { type: string }
+    Case:
+      type: object
+      required: [id, target_tier, status, submitted_at]
+      properties:
+        id: { type: string, format: uuid }
+        target_tier: { type: integer }
+        status: { type: string, enum: [submitted, manual_review, approved, rejected] }
+        action_url: { type: string, format: uri, description: 'While submitted: where to finish with the provider' }
+        submitted_at: { type: string, format: date-time }
+        decided_at: { type: string, format: date-time }
+    FundingAccount:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, active, failed] }
+        iban: { type: string }

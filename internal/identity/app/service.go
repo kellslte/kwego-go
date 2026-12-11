@@ -116,16 +116,20 @@ func (s *Service) ResendEmailCode(ctx context.Context, email string) error {
 // issue sends a fresh code. Within ResendEvery of the previous one for the same party and purpose
 // (whatever the target) it refuses with ErrThrottled, so neither an inbox nor a phone can be
 // flooded from one account. While the previous code is still live the attempt count carries
-// over, so a resend never resets the guessing budget. If the send fails the previous code is
-// restored: a mail outage must not cost the user the code they already had.
+// over, so a resend never resets the guessing budget.
+//
+// The code is sent before it is stored: a send that fails changes nothing, so the user keeps the
+// code they had, and a spent code is never written back. (Sending only queues the message in the
+// outbox; a store that then fails leaves one dead code in the queue, and the user asks again.)
 func (s *Service) issue(ctx context.Context, party id.ID, purpose domain.Purpose, to string) error {
 	now := s.d.Clock.Now()
 	code := s.d.Secrets.Code()
-	var ch domain.Challenge
 	prev, err := s.d.Store.LiveChallenge(ctx, party, purpose)
-	havePrev := err == nil
+	var ch domain.Challenge
+	var prevID id.ID // zero: there was none
 	switch {
-	case havePrev:
+	case err == nil:
+		prevID = prev.ID
 		if now.Before(prev.IssuedAt().Add(domain.ResendEvery)) {
 			return ErrThrottled
 		}
@@ -135,18 +139,35 @@ func (s *Service) issue(ctx context.Context, party id.ID, purpose domain.Purpose
 	default:
 		return err
 	}
-	if err := s.d.Store.PutChallenge(ctx, ch); err != nil {
-		return err
-	}
 	if err := s.d.Notifier.SendCode(ctx, to, purpose, code); err != nil {
-		if havePrev {
-			if rerr := s.d.Store.PutChallenge(ctx, prev); rerr != nil {
-				s.d.Log.Error("could not restore the previous code after a failed send", "party", party, "err", rerr)
-			}
-		}
 		return err
 	}
-	return nil
+	// The code is queued: store it even if the client has gone, or the message carries a dead code.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	// Over the code read at the start, re-read so that guesses made meanwhile still count. If
+	// another request issued a code meanwhile, that one stands and this queued one is dead.
+	for range maxAttempts {
+		cur, err := s.d.Store.LiveChallenge(ctx, party, purpose)
+		var before *domain.Challenge
+		switch {
+		case err == nil && cur.ID == prevID:
+			before = &cur
+			ch = cur.Successor(ch.ID, to, ch.CodeHash, now)
+		case err == nil:
+			return ErrThrottled
+		case errors.Is(err, ErrNotFound) && prevID == (id.ID{}):
+			ch = domain.NewChallenge(ch.ID, party, purpose, to, ch.CodeHash, now)
+		case errors.Is(err, ErrNotFound):
+			return ErrThrottled
+		default:
+			return err
+		}
+		if err := s.d.Store.ReplaceChallenge(ctx, before, ch); !errors.Is(err, ErrConcurrentUpdate) {
+			return err
+		}
+	}
+	return ErrBusy
 }
 
 // attempt checks a code against the party's live challenge, counting the attempt first.
@@ -206,8 +227,10 @@ func (s *Service) VerifyEmail(ctx context.Context, email, code, password string)
 	return s.saveParty(ctx, p.ID, func(c domain.Party) (domain.Party, error) { return c.VerifyEmail(s.d.Clock.Now()) })
 }
 
-// StartPhoneVerification records the number and sends a code to it. The caller is an
-// authenticated party acting on itself.
+// StartPhoneVerification sends a code to a new number. The number is held only by the code until
+// it is proved: the account keeps its verified number meanwhile, so neither a throttled request
+// nor someone holding a session can strip it. The caller is an authenticated party acting on
+// itself.
 func (s *Service) StartPhoneVerification(ctx context.Context, party id.ID, phone string) error {
 	// At most five distinct sends a day per account, and ten an hour per source: caps SMS pumping.
 	if err := s.limits(ctx, "phone", party.String(), 10, hour, 5, day); err != nil {
@@ -217,8 +240,15 @@ func (s *Service) StartPhoneVerification(ctx context.Context, party id.ID, phone
 	if err != nil {
 		return err
 	}
-	if err := s.saveParty(ctx, party, func(c domain.Party) (domain.Party, error) { return c.SetPhone(n) }); err != nil {
+	p, err := s.d.Store.GetParty(ctx, party)
+	if err != nil {
 		return err
+	}
+	if p.Status == domain.Closed {
+		return domain.ErrInvalidState
+	}
+	if p.Phone == n && p.PhoneVerified() {
+		return domain.ErrAlreadyVerified
 	}
 	return s.issue(ctx, party, domain.PurposePhone, n)
 }
@@ -227,17 +257,33 @@ func (s *Service) VerifyPhone(ctx context.Context, party id.ID, code string) err
 	if err := s.limits(ctx, "phoneverify", party.String(), 30, 10*time.Minute, 20, hour); err != nil {
 		return err
 	}
-	p, err := s.d.Store.GetParty(ctx, party)
-	if err != nil {
-		return ErrVerificationFailed
-	}
-	if p.Phone == "" {
+	ch, err := s.d.Store.LiveChallenge(ctx, party, domain.PurposePhone)
+	if errors.Is(err, ErrNotFound) {
 		return ErrPhoneNotSet
 	}
-	if err := s.attempt(ctx, party, domain.PurposePhone, p.Phone, code); err != nil {
+	if err != nil {
 		return err
 	}
-	err = s.saveParty(ctx, party, func(c domain.Party) (domain.Party, error) { return c.VerifyPhone(s.d.Clock.Now()) })
+	// From the attempt on, finish even if the client has gone: a code spent and a number left
+	// unsaved would cost the customer a new code. A save that still fails (a database error)
+	// leaves the number unverified: ask for a new code.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := s.attempt(ctx, party, domain.PurposePhone, ch.Target, code); err != nil {
+		// A retry after a success whose answer was lost: the number is already the verified one.
+		if p, perr := s.d.Store.GetParty(ctx, party); perr == nil && p.Phone == ch.Target && p.PhoneVerified() {
+			return nil
+		}
+		return err
+	}
+	// The number the code went to becomes the account's, verified.
+	err = s.saveParty(ctx, party, func(c domain.Party) (domain.Party, error) {
+		next, err := c.SetPhone(ch.Target)
+		if err != nil {
+			return next, err
+		}
+		return next.VerifyPhone(s.d.Clock.Now())
+	})
 	if errors.Is(err, ErrPhoneTaken) {
 		return ErrVerificationFailed // do not reveal that the number is verified on another account
 	}
@@ -256,9 +302,15 @@ const (
 	day  = 24 * time.Hour
 )
 
+// RateLimit is ErrRateLimited with the window that refused. Waiting that long always clears it.
+type RateLimit struct{ Period time.Duration }
+
+func (RateLimit) Error() string        { return ErrRateLimited.Error() }
+func (RateLimit) Is(target error) bool { return target == ErrRateLimited }
+
 func (s *Service) allow(ctx context.Context, key string, limit int, period time.Duration) error {
 	if !s.d.Limiter.Allow(ctx, key, limit, period) {
-		return ErrRateLimited
+		return RateLimit{Period: period}
 	}
 	return nil
 }
