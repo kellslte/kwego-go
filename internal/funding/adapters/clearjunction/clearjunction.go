@@ -299,16 +299,68 @@ func (c *Client) Payin(ctx context.Context, orderReference string) (domain.Evide
 	}, nil
 }
 
-func (c *Client) RefundDeclined(ctx context.Context, refundReference string) (bool, error) {
-	var out struct {
-		OrderReference string `json:"orderReference"`
-		Status         string `json:"status"`
-	}
+type refundStatus struct {
+	OrderReference string `json:"orderReference"`
+	Related        string `json:"relatedOrderReference"`
+	Status         string `json:"status"`
+}
+
+func (c *Client) refund(ctx context.Context, refundReference string) (refundStatus, error) {
+	var out refundStatus
 	if err := c.call(ctx, http.MethodGet, "/v7/gate/status/refund/orderReference/"+url.PathEscape(refundReference), nil, &out); err != nil {
-		return false, notFound(err)
+		return out, notFound(err)
 	}
 	if !strings.EqualFold(out.OrderReference, refundReference) {
-		return false, errors.New("clearjunction: the answer is for another refund")
+		return out, errors.New("clearjunction: the answer is for another refund")
 	}
-	return strings.EqualFold(out.Status, "declined"), nil
+	return out, nil
+}
+
+func (c *Client) RefundDeclined(ctx context.Context, refundReference string) (bool, error) {
+	out, err := c.refund(ctx, refundReference)
+	return strings.EqualFold(out.Status, "declined"), err
+}
+
+func (c *Client) RefundedOrder(ctx context.Context, refundReference string) (string, error) {
+	out, err := c.refund(ctx, refundReference)
+	if err == nil && out.Related == "" {
+		err = errors.New("clearjunction: the refund names no original order")
+	}
+	return out.Related, err
+}
+
+// Report reads the transaction report of our wallet, or of the whole account when no wallet is
+// configured. The contract documents no paging.
+//
+// ponytail: one response, bounded by httpx.MaxBody; a report that outgrows it fails the job
+// loudly. Shorten the period asked for if volume ever gets there.
+func (c *Client) Report(ctx context.Context, from, to time.Time) ([]domain.ReportEntry, error) {
+	in := map[string]string{"timestampFrom": from.UTC().Format(time.RFC3339), "timestampTo": to.UTC().Format(time.RFC3339)}
+	if c.cfg.WalletUUID != "" {
+		in["walletUuid"] = c.cfg.WalletUUID
+	}
+	var out struct {
+		Report []struct {
+			OrderReference  string      `json:"orderReference"`
+			TransactionType string      `json:"transactionType"`
+			OperStatus      string      `json:"operStatus"`
+			Amount          json.Number `json:"amount"`
+			Currency        string      `json:"currency"`
+		} `json:"report"`
+	}
+	if err := c.call(ctx, http.MethodPost, "/v7/gate/reports/transactionReport", in, &out); err != nil {
+		return nil, err
+	}
+	if out.Report == nil {
+		return nil, errors.New("clearjunction: the answer carries no report") // never read as "nothing happened"
+	}
+	entries := make([]domain.ReportEntry, len(out.Report))
+	for i, r := range out.Report {
+		if r.OrderReference == "" || r.TransactionType == "" {
+			return nil, errors.New("clearjunction: a report row names no order or type")
+		}
+		entries[i] = domain.ReportEntry{OrderReference: r.OrderReference, Type: r.TransactionType,
+			Status: r.OperStatus, Amount: r.Amount.String(), Currency: r.Currency}
+	}
+	return entries, nil
 }

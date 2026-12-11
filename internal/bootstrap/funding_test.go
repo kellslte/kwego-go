@@ -51,6 +51,7 @@ type fakeCJ struct {
 	fail    int      // creates to fail before the provider records anything
 	sent    []string // every clientOrder a create carried
 	payins  map[string]payin
+	report  string // the transaction report's rows, as JSON
 }
 
 func (f *fakeCJ) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +67,8 @@ func (f *fakeCJ) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.Contains(r.URL.Path, "/status/refund/"):
 		_, _ = fmt.Fprintf(w, `{"orderReference":%q,"status":"captured"}`, last)
+	case r.URL.Path == "/v7/gate/reports/transactionReport":
+		_, _ = fmt.Fprintf(w, `{"requestReference":"r","report":[%s]}`, f.report)
 	case r.Method == http.MethodPost:
 		var in struct {
 			ClientOrder string `json:"clientOrder"`
@@ -431,12 +434,43 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 	sweep()
 	expect("late", "credited", "", 125_000)
 
+	// A deposit nobody announced is found in the provider's report, proved and credited; the next
+	// comparison closes the difference.
+	cj.set("unannounced", final)
+	cj.mu.Lock()
+	cj.report = `{"orderReference":"unannounced","transactionType":"Payin","operStatus":"captured","amount":250.00,"currency":"GBP"}`
+	cj.mu.Unlock()
+	reconcile := func() {
+		t.Helper()
+		clk.Advance(time.Hour)
+		if jobs[2].Name != "funding_reconcile" {
+			t.Fatal(jobs[2].Name)
+		}
+		must(jobs[2].Run(ctx))
+	}
+	open2 := func() (n int) {
+		t.Helper()
+		must(pool.QueryRow(ctx, `SELECT count(*) FROM funding.differences WHERE resolved_at IS NULL AND order_reference='unannounced'`).Scan(&n))
+		return n
+	}
+	// Credited orders the report leaves out are asked about one by one, and stand.
+	reconcile()
+	if balance() != 125_000 || open2() != 1 {
+		t.Fatalf("the report itself must not credit: balance %d, open %d", balance(), open2())
+	}
+	sweep()
+	expect("unannounced", "credited", "", 150_000)
+	reconcile()
+	if open2() != 0 {
+		t.Fatal("the difference stayed open after the credit")
+	}
+
 	// A reversal is flagged for a person, never taken back automatically.
 	must(jobs[1].Run(ctx))
 	cj.set("late", with(func(p *payin) { p.status = "returned" }))
 	announce("late")
 	sweep()
-	expect("late", "credited", "reversal_reported", 125_000)
+	expect("late", "credited", "reversal_reported", 150_000)
 	if err := jobs[1].Run(ctx); err == nil {
 		t.Fatal("the audit must report a reversal")
 	}
@@ -446,7 +480,7 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 		t.Fatal("refund webhook")
 	}
 	sweep()
-	expect("typed-only", "credited", "reversal_reported", 125_000)
+	expect("typed-only", "credited", "reversal_reported", 150_000)
 
 	// The database itself refuses to change what was credited.
 	if _, err := pool.Exec(ctx, `UPDATE funding.payins SET amount=1 WHERE order_reference='pay-1'`); err == nil {

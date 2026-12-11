@@ -93,7 +93,19 @@ Vendor console setup before going live: publish the two Didit workflows and the 
 
 Off unless the `KWEGO_CLEARJUNCTION_*` base URL, key, password and postback URL and `KWEGO_FUNDING_IBAN_KEY` are set (with the encryption keys). Clear Junction accepts calls only from allow-listed IP addresses, and rejects a request whose clock is more than 5 minutes off. To open it for a pilot: run `cmd/provision`; point Clear Junction's payin, refund and allocation notifications at `POST /webhooks/funding/clearjunction`; list staff party ids in `KWEGO_FUNDING_PILOT_PARTIES`; set the `fund_credit.limit.t2.gbp` and `eur` controls; then open `funding.enabled` (both need a second person). Read ADR 0009 first: it lists what must be confirmed in the sandbox.
 
-Jobs: `funding_sweep` follows up accounts and payins; `funding_audit` fails when a credited payin does not match the ledger or was reported reversed, and warns about payins held for over an hour.
+Jobs: `funding_sweep` follows up accounts and payins; `funding_audit` fails when a credited payin does not match the ledger or was reported reversed, and warns about payins held for over an hour. `funding_reconcile` (every `KWEGO_AUDIT_EVERY`) compares the provider's transaction report with our records and fails while a difference is open:
+
+```sql
+SELECT order_reference, kind, amount, currency, first_seen_at FROM funding.differences WHERE resolved_at IS NULL;
+```
+
+| Difference | Meaning and action |
+| --- | --- |
+| `not_credited` | The provider completed a deposit we have not credited. See the payin's held reason below; it closes when credited. If it is held as `refund_announced`, confirm in the provider statement that the payer got everything back; nothing closes it yet. |
+| `amount_mismatch` | We credited a different amount from the one reported. Compare with the provider statement. |
+| `reversed_after_credit`, `provider_reversal` | The money went back at the provider. Recover by hand through the four-eyes process. |
+| `refund_unchecked`, `credit_unchecked` | The provider could not be asked about a refund or a credit. Retried every run; if it persists, check the worker log and raise with the provider. |
+| `not_confirmed` | A credit the report does not show and the provider does not confirm. Raise with the provider before anything else. |
 
 | Held reason (`funding.payins.reason`) | Meaning and action |
 | --- | --- |

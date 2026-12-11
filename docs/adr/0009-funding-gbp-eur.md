@@ -29,6 +29,16 @@ Deliberately by party, not by `Idempotency-Key`: a party has one live account, s
 
 An announced refund is recorded by its own reference, even if its payin has not arrived yet, and its status is asked from the provider. Until that says `declined`, an uncredited payin is held and a credited one is flagged. A partial refund holds the whole payin for a person.
 
+## Reconciliation
+
+`funding_reconcile` compares Clear Junction's transaction report (`POST /v7/gate/reports/transactionReport`) with our records. It never moves money: a pay-in we never heard of is recorded and then proved by the status check like any other.
+
+- Each run reads the next period of at most seven days, going back 72 hours over what is already covered and stopping 15 minutes before now. A failed run covers nothing, so there are no gaps. The first run reads the last seven days.
+- Runs are kept in `funding.reconciliations`; that table is the evidence for the phase 4 exit ("reconciles to the provider for a full cycle").
+- A disagreement is kept in `funding.differences` and the job fails while any is open. `not_credited` closes itself once the order is credited with the reported amount, or once the report shows it returned while uncredited. A refund never closes it, even a full one: which refund amount is the one the payer got back is not confirmed, so a person decides. A refund or credit lookup that fails is kept as `refund_unchecked` or `credit_unchecked`, asked again by every run, and does not hold up later periods; a run spends at most three minutes on such lookups. These three get an hour's grace. The others (`amount_mismatch`, `reversed_after_credit`, `not_confirmed`, `provider_reversal`) need a person, and nothing can close them until staff approvals exist.
+- A refund in the report is learned from its status, so a lost refund notification is caught.
+- The report is scoped to `KWEGO_CLEARJUNCTION_WALLET_UUID` when set. **Go needs its own wallet**: on a wallet shared with Laravel, Laravel's deposits would be recorded here and held as `unknown_account`.
+
 ## Provider contract
 
 Source of truth: Clear Junction's OpenAPI contract, `https://api-docs.clearjunction.com/openapi/openapi.yaml`, read 2026-12-10. Where the Laravel integration differs, the contract is followed:
@@ -48,7 +58,7 @@ Inbound, a bare hash is still accepted, because production receives them today.
 ## Not done, and needed before a pilot
 
 1. **Customer HTTP API** for registration, sign-in and KYC does not exist; `GET/POST /funding/accounts` accept a session token that nothing over HTTP can issue yet. There is also no `api/openapi.yaml` yet.
-2. **Reconciliation against Clear Junction.** The audit proves our records match our ledger; it cannot find a payin whose notification never arrived. The contract has `POST /v7/gate/reports/transactionReport` for this; it is not built, and spec Phase 4 is not complete without it.
+2. **A reconciliation cycle against the real provider.** Built against the contract only. To confirm in the sandbox: which time the report's period filters on (created or last changed); that `amount` is the net applied to the wallet, as the status endpoint's is; how a pay-in return or chargeback row names the original order; and whether the report is ever paged (the contract shows no paging).
 3. **Sandbox confirmation** of what the contract leaves open: the values of `operStatus` and `complianceStatus` (we credit only `captured` with `clean` or `approved`); whether a payin can read `settled` after `captured` (today it is held, not credited); whether a refunded payin itself changes status; whether a GBP payin always carries the IBAN (it is optional for UK transfers, and without it the payin is held); which form of `Authorization` is sent.
 4. **Account closed or blocked by the provider** (`virtualAccountActionNotification`) is not reflected: the customer keeps seeing the IBAN.
 

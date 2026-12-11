@@ -4,6 +4,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -189,6 +190,96 @@ func (s *Store) UpdatePayin(ctx context.Context, before, after domain.Payin, nex
 
 func (s *Store) CreditedSince(ctx context.Context, since time.Time) ([]domain.Payin, error) {
 	return s.payins(ctx, `SELECT `+payinCols+` FROM funding.payins WHERE state='credited' AND (credited_at >= $1 OR reason <> '') ORDER BY credited_at`, since)
+}
+
+func (s *Store) PayinByOrder(ctx context.Context, provider, orderReference string) (domain.Payin, error) {
+	found, err := s.payins(ctx, `SELECT `+payinCols+` FROM funding.payins WHERE provider=$1 AND order_reference=$2`, provider, orderReference)
+	if err != nil {
+		return domain.Payin{}, err
+	}
+	if len(found) == 0 {
+		return domain.Payin{}, domain.ErrNotFound
+	}
+	return found[0], nil
+}
+
+func (s *Store) CreditedBetween(ctx context.Context, from, to time.Time) ([]domain.Payin, error) {
+	return s.payins(ctx, `SELECT `+payinCols+` FROM funding.payins WHERE state='credited' AND credited_at >= $1 AND credited_at < $2 ORDER BY credited_at`, from, to)
+}
+
+func (s *Store) ReconciledUntil(ctx context.Context, provider string) (time.Time, error) {
+	var until *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT max(period_to) FROM funding.reconciliations WHERE provider=$1`, provider).Scan(&until); err != nil || until == nil {
+		return time.Time{}, err
+	}
+	return *until, nil
+}
+
+func (s *Store) SaveReconciliation(ctx context.Context, provider string, r app.Reconciliation) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `INSERT INTO funding.reconciliations (provider,period_from,period_to,matched,differences,ran_at) VALUES ($1,$2,$3,$4,$5,$6)`,
+		provider, r.From, r.To, r.Matched, len(r.Differences), r.At); err != nil {
+		return err
+	}
+	for _, d := range r.Differences {
+		var amount *int64
+		var currency *string
+		if d.Amount.Minor() != 0 {
+			m, c := d.Amount.Minor(), d.Amount.Currency().Code()
+			amount, currency = &m, &c
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO funding.differences (provider,order_reference,kind,amount,currency,first_seen_at,last_seen_at)
+		  VALUES ($1,$2,$3,$4,$5,$6,$6)
+		  ON CONFLICT (provider,order_reference,kind) DO UPDATE SET amount=EXCLUDED.amount, currency=EXCLUDED.currency,
+		    last_seen_at=EXCLUDED.last_seen_at, resolved_at=NULL,
+		    -- Reopened is new again, for the grace it gets.
+		    first_seen_at=CASE WHEN funding.differences.resolved_at IS NULL THEN funding.differences.first_seen_at ELSE EXCLUDED.first_seen_at END`, provider, d.OrderReference, d.Kind, amount, currency, r.At); err != nil {
+			return err
+		}
+	}
+	for _, d := range r.Resolved {
+		if !domain.ClosesItself(d.Kind) {
+			return fmt.Errorf("funding: a %s difference needs a person", d.Kind)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE funding.differences SET resolved_at=$4 WHERE provider=$1 AND order_reference=$2 AND kind=$3 AND resolved_at IS NULL`,
+			provider, d.OrderReference, d.Kind, r.At); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE funding.differences d SET resolved_at=$2 WHERE d.provider=$1 AND d.kind=$3 AND d.resolved_at IS NULL
+	  AND EXISTS (SELECT 1 FROM funding.payins p WHERE p.provider=d.provider AND p.order_reference=d.order_reference
+	    AND p.state='credited' AND (d.amount IS NULL OR (p.amount=d.amount AND p.currency=d.currency)))`, provider, r.At, domain.DiffNotCredited); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) OpenDifferences(ctx context.Context, provider string) ([]app.OpenDifference, error) {
+	rows, err := s.pool.Query(ctx, `SELECT order_reference,kind,amount,currency,first_seen_at FROM funding.differences
+	  WHERE provider=$1 AND resolved_at IS NULL ORDER BY first_seen_at, order_reference, kind`, provider)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (app.OpenDifference, error) {
+		var d app.OpenDifference
+		var amount *int64
+		var currency *string
+		if err := r.Scan(&d.OrderReference, &d.Kind, &amount, &currency, &d.FirstSeen); err != nil {
+			return d, err
+		}
+		if amount != nil && currency != nil {
+			c, ok := domain.Currency(*currency)
+			if !ok {
+				return d, fmt.Errorf("funding: unknown currency %q on a difference", *currency)
+			}
+			d.Amount = money.New(*amount, c)
+		}
+		return d, nil
+	})
 }
 
 func (s *Store) StuckPayins(ctx context.Context, before time.Time) (int, error) {

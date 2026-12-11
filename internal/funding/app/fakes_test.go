@@ -3,6 +3,7 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -27,6 +28,14 @@ type memStore struct {
 	accounts []*accountRow
 	payins   []*payinRow
 	refunds  map[string][]string
+	covered  time.Time
+	differs  []*differenceRow
+}
+
+type differenceRow struct {
+	provider string
+	d        app.OpenDifference
+	resolved bool
 }
 
 func (m *memStore) InsertAccount(_ context.Context, a domain.Account, next time.Time) error {
@@ -178,6 +187,71 @@ func (m *memStore) CreditedSince(_ context.Context, since time.Time) (out []doma
 	return out, nil
 }
 
+func (m *memStore) PayinByOrder(_ context.Context, provider, ref string) (domain.Payin, error) {
+	if r := m.order(provider, ref); r != nil {
+		return r.p, nil
+	}
+	return domain.Payin{}, domain.ErrNotFound
+}
+
+func (m *memStore) CreditedBetween(_ context.Context, from, to time.Time) (out []domain.Payin, _ error) {
+	for _, r := range m.payins {
+		if r.p.State == domain.Credited && !r.credited.Before(from) && r.credited.Before(to) {
+			out = append(out, r.p)
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) ReconciledUntil(context.Context, string) (time.Time, error) {
+	return m.covered, nil
+}
+
+func (m *memStore) SaveReconciliation(_ context.Context, provider string, r app.Reconciliation) error {
+	if r.To.After(m.covered) {
+		m.covered = r.To
+	}
+	for _, d := range r.Differences {
+		i := slices.IndexFunc(m.differs, func(x *differenceRow) bool {
+			return x.provider == provider && x.d.OrderReference == d.OrderReference && x.d.Kind == d.Kind
+		})
+		if i < 0 {
+			m.differs = append(m.differs, &differenceRow{provider: provider, d: app.OpenDifference{Difference: d, FirstSeen: r.At}})
+			continue
+		}
+		if m.differs[i].resolved {
+			m.differs[i].d.FirstSeen = r.At
+		}
+		m.differs[i].d.Amount, m.differs[i].resolved = d.Amount, false
+	}
+	for _, d := range r.Resolved {
+		if !domain.ClosesItself(d.Kind) {
+			return errors.New("needs a person")
+		}
+		for _, x := range m.differs {
+			if x.provider == provider && x.d.OrderReference == d.OrderReference && x.d.Kind == d.Kind {
+				x.resolved = true
+			}
+		}
+	}
+	for _, x := range m.differs {
+		if o := m.order(provider, x.d.OrderReference); x.provider == provider && x.d.Kind == domain.DiffNotCredited &&
+			o != nil && o.p.State == domain.Credited && (x.d.Amount.Minor() == 0 || o.p.Amount == x.d.Amount) {
+			x.resolved = true
+		}
+	}
+	return nil
+}
+
+func (m *memStore) OpenDifferences(_ context.Context, provider string) (out []app.OpenDifference, _ error) {
+	for _, x := range m.differs {
+		if x.provider == provider && !x.resolved {
+			out = append(out, x.d)
+		}
+	}
+	return out, nil
+}
+
 func (m *memStore) StuckPayins(_ context.Context, before time.Time) (n int, _ error) {
 	for _, r := range m.payins {
 		if r.p.State != domain.Credited && r.p.Reason != domain.ReasonRefused && r.p.CreatedAt.Before(before) {
@@ -188,11 +262,18 @@ func (m *memStore) StuckPayins(_ context.Context, before time.Time) (n int, _ er
 }
 
 type provider struct {
-	evidence map[string]domain.Evidence
-	iban     string
-	created  []string
-	onPayin  func()          // runs once, while the payin is being asked about
-	declined map[string]bool // refunds the provider reports as declined
+	evidence    map[string]domain.Evidence
+	iban        string
+	created     []string
+	onPayin     func()          // runs once, while the payin is being asked about
+	declined    map[string]bool // refunds the provider reports as declined
+	report      []domain.ReportEntry
+	reportErr   error
+	periods     [][2]time.Time
+	refunded    map[string]string // refund reference to the order refunded
+	refundAsked int
+	payinErr    map[string]error
+	hang        bool // refund lookups never answer
 }
 
 func (*provider) Name() string { return "p" }
@@ -203,6 +284,24 @@ func (p *provider) CreateIBAN(_ context.Context, r app.IBANRequest) (app.IBANRes
 func (*provider) IBANStatus(context.Context, string) (app.IBANResult, error) {
 	return app.IBANResult{}, app.ErrProviderNotFound
 }
+func (p *provider) Report(_ context.Context, from, to time.Time) ([]domain.ReportEntry, error) {
+	p.periods = append(p.periods, [2]time.Time{from, to})
+	return p.report, p.reportErr
+}
+
+func (p *provider) RefundedOrder(ctx context.Context, ref string) (string, error) {
+	if p.hang {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	p.refundAsked++
+	order, ok := p.refunded[ref]
+	if !ok {
+		return "", app.ErrProviderNotFound
+	}
+	return order, nil
+}
+
 func (p *provider) RefundDeclined(_ context.Context, ref string) (bool, error) {
 	return p.declined[ref], nil
 }
@@ -210,6 +309,9 @@ func (p *provider) Payin(_ context.Context, ref string) (domain.Evidence, error)
 	if hook := p.onPayin; hook != nil {
 		p.onPayin = nil
 		hook()
+	}
+	if err := p.payinErr[ref]; err != nil {
+		return domain.Evidence{}, err
 	}
 	e, ok := p.evidence[ref]
 	if !ok {

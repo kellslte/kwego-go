@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kwegofx/kwegofx/internal/funding/app"
 	"github.com/kwegofx/kwegofx/internal/platform/clock"
@@ -89,6 +91,38 @@ func TestOnlyDocumentedCodesDecideAnything(t *testing.T) {
 		if createErr == nil || errors.Is(createErr, app.ErrProviderRejected) != tc.rejected ||
 			errors.Is(statusErr, app.ErrProviderNotFound) != tc.notFound || errors.Is(payinErr, app.ErrProviderNotFound) != tc.notFound {
 			t.Errorf("%d %s: %v / %v / %v", tc.status, tc.code, createErr, statusErr, payinErr)
+		}
+	}
+}
+
+// The report request names the period and our wallet, and an answer without a report is never
+// read as "nothing happened".
+func TestTransactionReport(t *testing.T) {
+	answer := `{"requestReference":"x","report":[{"orderReference":"o","transactionType":"Payin","operStatus":"captured","amount":147,"currency":"EUR"}]}`
+	var asked string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		asked = r.Method + " " + r.URL.Path + " " + string(b)
+		_, _ = io.WriteString(w, answer)
+	}))
+	defer srv.Close()
+	c, err := New(Config{BaseURL: srv.URL, AllowInsecure: true, APIKey: "k", APIPassword: "p", WalletUUID: "w-1", PostbackURL: "https://api.test/hook"}, clock.System{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	rows, err := c.Report(context.Background(), from, from.Add(24*time.Hour))
+	if err != nil || len(rows) != 1 || rows[0].Amount != "147" || rows[0].Status != "captured" {
+		t.Fatalf("%+v %v", rows, err)
+	}
+	want := `POST /v7/gate/reports/transactionReport {"timestampFrom":"2026-12-01T00:00:00Z","timestampTo":"2026-12-02T00:00:00Z","walletUuid":"w-1"}`
+	if asked != want {
+		t.Fatalf("asked %s", asked)
+	}
+	for _, bad := range []string{`{}`, `{"report":null}`, `{"report":[{"amount":1}]}`, `not json`} {
+		answer = bad
+		if _, err := c.Report(context.Background(), from, from.Add(time.Hour)); err == nil {
+			t.Errorf("accepted %s", bad)
 		}
 	}
 }
