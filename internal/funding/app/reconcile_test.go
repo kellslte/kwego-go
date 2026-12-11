@@ -287,3 +287,15 @@ func TestHangingLookupsDoNotStopTheRun(t *testing.T) {
 		t.Fatal("nothing was recorded")
 	}
 }
+
+// A status nobody recognises never passes for a match: the provider is asked.
+func TestAnUnknownStatusIsAskedAbout(t *testing.T) {
+	w := newWorld(t)
+	w.arrive("a", nil)
+	w.sweep()
+	delete(w.prov.evidence, "a")
+	if err := w.reconcile(row("a", "captured", "10.00"), row("a", "on_hold", "10.00")); err == nil {
+		t.Fatal("an unknown status passed for a match")
+	}
+	w.open("a:" + domain.DiffNotConfirmed)
+}

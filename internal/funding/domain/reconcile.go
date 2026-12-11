@@ -52,7 +52,10 @@ type Outcome struct {
 	OrderReference string
 	Completed      bool
 	Reversed       bool
-	Amount         money.Money // set when Completed and readable
+	// Unclear: a status we do not recognise. The order is then neither matched nor passed over:
+	// the provider is asked about it, and nothing is ever credited from the report.
+	Unclear bool
+	Amount  money.Money // set when Completed and readable
 }
 
 // PayinOutcomes folds the report's rows into one outcome per pay-in order, in the order first
@@ -72,8 +75,9 @@ func PayinOutcomes(entries []ReportEntry) []Outcome {
 			out = append(out, Outcome{OrderReference: ref})
 		}
 		switch status := strings.ToLower(e.Status); {
-		case slices.Contains([]string{"returned", "declined", "rejected", "canceled", "expired"}, status):
+		case slices.Contains(refused, status):
 			out[i].Reversed = true
+		case status == "created" || status == "pending" || status == "authorized":
 		case status == "captured" || status == "settled":
 			amount := ReportAmount(e)
 			// Rows that disagree with each other are not an amount to compare with.
@@ -81,6 +85,8 @@ func PayinOutcomes(entries []ReportEntry) []Outcome {
 				unreadable[ref] = true
 			}
 			out[i].Completed, out[i].Amount = true, amount
+		default:
+			out[i].Unclear = true
 		}
 	}
 	for i := range out {

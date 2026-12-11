@@ -171,6 +171,13 @@ func (s *Service) comparePayins(ctx context.Context, outcomes []domain.Outcome, 
 		}
 		credited := err == nil && p.State == domain.Credited
 		switch {
+		case o.Unclear && !o.Reversed:
+			// Asked about below if credited; otherwise followed up like any announced order.
+			if !credited {
+				if err := s.NotePayin(ctx, o.OrderReference); err != nil {
+					return err
+				}
+			}
 		case o.Reversed && credited:
 			run.differ(o.OrderReference, domain.DiffReversed, p.Amount) // the report may show no amount
 			if err := s.NoteOther(ctx, o.OrderReference); err != nil {
@@ -204,7 +211,7 @@ func (s *Service) comparePayins(ctx context.Context, outcomes []domain.Outcome, 
 func (s *Service) compareCredited(ctx, asking context.Context, outcomes []domain.Outcome, open []OpenDifference, run *Reconciliation) error {
 	shown := map[string]bool{}
 	for _, o := range outcomes {
-		if o.Completed || o.Reversed {
+		if (o.Completed || o.Reversed) && !o.Unclear {
 			shown[o.OrderReference] = true
 		}
 	}

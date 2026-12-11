@@ -117,12 +117,15 @@ type Evidence struct {
 	Returned          bool
 }
 
+// refused are the statuses under which the money did not, or no longer, reach us. Judge and the
+// reconciliation read the same list.
+var refused = []string{"rejected", "declined", "failed", "cancelled", "canceled", "returned", "expired", "blocked"}
+
 // Judge returns the amount to credit and ReasonNone only for a final, clean, self-consistent
 // payin. Anything unrecognised is not final: it never credits.
 func Judge(e Evidence) (money.Money, string) {
 	none := money.Money{}
 	status, oper, comp := strings.ToLower(e.Status), strings.ToLower(e.OperStatus), strings.ToLower(e.ComplianceStatus)
-	refused := []string{"rejected", "declined", "failed", "cancelled", "canceled", "returned", "expired", "blocked"}
 	switch {
 	case e.TransactionType != "Payin":
 		return none, ReasonBadEvidence
