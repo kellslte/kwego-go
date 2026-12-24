@@ -1,6 +1,6 @@
 # ADR 0012: Provider packages and decoding rules
 
-Status: proposed. Implements rules P2, P8 and P9 of `Kwego_Go_Migration_Spec_v2_2026-12-23.md` (Part B, §B2–B3; kept outside this repository, in `~/Documents/Personal/Kwego/reports/`). The changes are planned for migration phase M1 (ADR 0011). This ADR complements ADR 0005: the payout `httpprovider` kit stays.
+Status: proposed. Implements rules P2, P8 and P9 of spec v2 (Part B, §B2–B3; confidential, kept outside this repository; carried into [`docs/spec/platform-spec.md`](../spec/platform-spec.md) §3.3 and §10). The changes are planned for migration phase M1 (ADR 0011). This ADR complements ADR 0005: the payout `httpprovider` kit stays.
 
 ## Context
 
