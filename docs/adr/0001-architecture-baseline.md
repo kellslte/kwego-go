@@ -1,6 +1,6 @@
 # ADR 0001: Architecture baseline
 
-Status: proposed (draft until the owner signs off Phase 0). Source: `Kwego_Go_Platform_Spec_2026-12-09.md` (kept outside this repository).
+Status: proposed (draft until the owner signs off Phase 0). Source: spec v1 (confidential, kept outside this repository); current spec: [`docs/spec/platform-spec.md`](../spec/platform-spec.md).
 
 ## Decisions taken for the scaffold
 

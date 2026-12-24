@@ -155,7 +155,7 @@ func (p *Provider) open(ctx context.Context, req app.VerifyRequest) (app.Result,
 		if err != nil {
 			return app.Result{Outcome: domain.Review, Reason: "unsupported_country"}, nil
 		}
-		payload["expected_details"] = map[string]string{"address": req.Sub.Address, "country": region.ISO3()}
+		payload["expected_details"] = map[string]string{"address": req.Sub.Address.String(), "country": region.ISO3()}
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {

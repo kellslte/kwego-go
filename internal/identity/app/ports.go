@@ -72,8 +72,9 @@ type Store interface {
 	SetPassword(ctx context.Context, party id.ID, hash string) error
 	RecordLoginFailure(ctx context.Context, party id.ID, now time.Time) error
 
-	// PutChallenge stores ch as the party's one live challenge for its purpose, replacing any other.
-	PutChallenge(ctx context.Context, ch domain.Challenge) error
+	// ReplaceChallenge makes next the party's one live challenge for its purpose, provided the
+	// current one is still before (nil: there was none). Otherwise ErrConcurrentUpdate.
+	ReplaceChallenge(ctx context.Context, before *domain.Challenge, next domain.Challenge) error
 	LiveChallenge(ctx context.Context, party id.ID, p domain.Purpose) (domain.Challenge, error)
 	SaveChallenge(ctx context.Context, before, after domain.Challenge) error
 

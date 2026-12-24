@@ -198,7 +198,8 @@ func TestVerificationCodeIsBoundedSingleUseAndExpires(t *testing.T) {
 	if err := e.svc.VerifyEmail(ctx, "ada@example.com", "123456", pw); !errors.Is(err, app.ErrVerificationFailed) {
 		t.Fatalf("guessing is bounded: the right code after five misses must fail: %v", err)
 	}
-	// Asking for a new code must not reset the budget while the old one is still live.
+	// Asking for a new code must not reset the budget while the old one is still live: the one
+	// guessing limit the database enforces, whatever the number of API processes.
 	e.clk.Advance(domain.ResendEvery + time.Second)
 	if err := e.svc.ResendEmailCode(ctx, "ada@example.com"); err != nil {
 		t.Fatal(err)
@@ -401,11 +402,36 @@ func TestPhoneVerification(t *testing.T) {
 	if pr, _ := e.svc.Authenticate(ctx, tk.Access); !pr.PhoneVerified {
 		t.Fatal("the principal carries phone verification for the eligibility policy")
 	}
-	// Setting a different number clears the verification.
+	// A new number replaces the verified one only once it is proved.
+	if err := e.svc.StartPhoneVerification(ctx, party, "+2348012345678"); !errors.Is(err, domain.ErrAlreadyVerified) {
+		t.Fatalf("the same number again: %v", err)
+	}
 	e.clk.Advance(domain.ResendEvery + time.Second)
-	_ = e.svc.StartPhoneVerification(ctx, party, "+447700900999")
-	if p, _ = e.store.GetParty(ctx, party); p.PhoneVerified() {
-		t.Fatal("a new number starts unverified")
+	if err := e.svc.StartPhoneVerification(ctx, party, "+447700900999"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.StartPhoneVerification(ctx, party, "+447700900998"); !errors.Is(err, app.ErrThrottled) {
+		t.Fatalf("throttled: %v", err)
+	}
+	if p, _ = e.store.GetParty(ctx, party); !p.PhoneVerified() || p.Phone != "+2348012345678" {
+		t.Fatalf("the verified number was dropped before the new one was proved: %+v", p)
+	}
+	if err := e.svc.VerifyPhone(ctx, party, "000000"); !errors.Is(err, app.ErrVerificationFailed) {
+		t.Fatalf("wrong code: %v", err)
+	}
+	if err := e.svc.VerifyPhone(ctx, party, "123456"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ = e.store.GetParty(ctx, party); !p.PhoneVerified() || p.Phone != "+447700900999" {
+		t.Fatalf("after proof: %+v", p)
+	}
+	// Once proved, the code is spent: neither a wrong code nor a repeat of the right one may report
+	// success, even though the number is already the account's verified number.
+	if err := e.svc.VerifyPhone(ctx, party, "000000"); !errors.Is(err, app.ErrVerificationFailed) {
+		t.Fatalf("wrong code on a verified number: %v", err)
+	}
+	if err := e.svc.VerifyPhone(ctx, party, "123456"); !errors.Is(err, app.ErrVerificationFailed) {
+		t.Fatalf("repeat of a spent code: %v", err)
 	}
 }
 
@@ -703,3 +729,48 @@ func TestWrongCodesAreLimitedPerAddress(t *testing.T) {
 }
 
 func e0Clock() *clock.Fixed { return clock.NewFixed(time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)) }
+
+// A send that fails must never bring a spent code back: a reset code works once.
+func TestAFailedSendNeverRevivesASpentCode(t *testing.T) {
+	e := newEnv(t)
+	e.active("ada@example.com")
+	if err := e.svc.RequestPasswordReset(ctx, "ada@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	used := e.out.codes[len(e.out.codes)-1].Code
+	if err := e.svc.ResetPassword(ctx, "ada@example.com", used, "a brand new password"); err != nil {
+		t.Fatal(err)
+	}
+	e.clk.Advance(domain.ResendEvery + time.Second)
+	e.sec.code.Store("654321") // the code that never arrives
+	e.out.err = errors.New("mail down")
+	_ = e.svc.RequestPasswordReset(ctx, "ada@example.com")
+	e.out.err = nil
+	if err := e.svc.ResetPassword(ctx, "ada@example.com", used, "yet another password"); !errors.Is(err, app.ErrVerificationFailed) {
+		t.Fatalf("a spent reset code worked again: %v", err)
+	}
+}
+
+func mustPartyByEmail(e *env, email string) id.ID {
+	e.t.Helper()
+	p, err := e.store.GetPartyByEmail(ctx, email)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return p.ID
+}
+
+// While a code is still usable, a resend keeps its guess count.
+func TestAResendKeepsTheGuessesOfAUsableCode(t *testing.T) {
+	e := newEnv(t)
+	_ = e.svc.Register(ctx, "ada@example.com")
+	_ = e.svc.VerifyEmail(ctx, "ada@example.com", "000000", pw)
+	_ = e.svc.VerifyEmail(ctx, "ada@example.com", "000001", pw)
+	e.clk.Advance(domain.ResendEvery + time.Second)
+	if err := e.svc.ResendEmailCode(ctx, "ada@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if ch, _ := e.store.LiveChallenge(ctx, mustPartyByEmail(e, "ada@example.com"), domain.PurposeEmail); ch.Attempts != 2 {
+		t.Fatalf("attempts %d, want 2", ch.Attempts)
+	}
+}

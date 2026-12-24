@@ -2,6 +2,7 @@
 package adapters
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -95,25 +96,60 @@ func SameDocument(typed, verified string) bool {
 	return a != "" && a == clean(verified)
 }
 
-// subUnits are words after which a number names a part of a building.
-var subUnits = []string{"flat", "unit", "apartment", "apt", "suite", "block", "shop", "room", "office"}
+var nigerianPostcode = regexp.MustCompile(`^[0-9]{6}$`)
 
-// AddressMatches is deliberately strict: the typed address must be street level (at least three
-// words, one holding a number) and appear in the verified address as one run of words, so a house
-// number cannot be borrowed from a block or flat elsewhere in it. Anything looser ("1 Example
-// Street" against "12 Example Close") goes to a person.
-func AddressMatches(typed, verified string) bool {
+// NigerianAddressMatches checks a structured address against the one line a provider verified.
+// The parts, in order, must account for ALL of the verified address: nothing typed that was not
+// verified, and nothing verified left out. So a part cannot be borrowed from elsewhere in the
+// address, nor a house number, flat or state dropped. Whatever does not fit goes to a person.
+//
+// The order is line 1 and line 2 (either first), city, state, country, with the postal code
+// anywhere from the city on. Each part but the postal code starts where a comma does. A state
+// may be missing from the verified address only when it has the city's name.
+func NigerianAddressMatches(line1, line2, city, state, postal, verified string) bool {
 	words := func(v string) []string {
 		return strings.FieldsFunc(strings.ToLower(v), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 	}
-	have, want := words(verified), words(typed)
-	if len(want) < 3 || !slices.ContainsFunc(want, func(w string) bool { return strings.IndexFunc(w, unicode.IsDigit) >= 0 }) {
+	var have []string
+	starts := map[int]bool{} // where a comma-separated segment begins
+	for _, segment := range strings.Split(verified, ",") {
+		starts[len(have)] = true
+		have = append(have, words(segment)...)
+	}
+	l1, l2, c, st := words(line1), words(line2), words(city), words(state)
+	code := strings.Join(strings.Fields(postal), "")
+	if len(l1) < 2 || strings.IndexFunc(line1, unicode.IsDigit) < 0 || len(c) == 0 || (code != "" && !nigerianPostcode.MatchString(code)) {
 		return false
 	}
-	for i := 0; i+len(want) <= len(have); i++ {
-		// "Flat 5, Park Road" is not "5 Park Road".
-		if slices.Equal(have[i:i+len(want)], want) && (i == 0 || !slices.Contains(subUnits, have[i-1])) {
-			return true
+	fits := func(parts ...[]string) bool {
+		var all []string
+		for _, part := range parts {
+			isCode := len(part) == 1 && part[0] == code
+			if len(part) > 0 && !isCode && !starts[len(all)] {
+				return false
+			}
+			all = append(all, part...)
+		}
+		return slices.Equal(all, have)
+	}
+	states := [][]string{st}
+	if slices.Equal(st, c) {
+		states = append(states, nil) // "Lagos" once for both
+	}
+	for _, lines := range [][2][]string{{l1, l2}, {l2, l1}} {
+		for _, s := range states {
+			for _, country := range [][]string{{"nigeria"}, nil} {
+				if code == "" {
+					if fits(lines[0], lines[1], c, s, country) {
+						return true
+					}
+					continue
+				}
+				zip := []string{code}
+				if fits(lines[0], lines[1], c, zip, s, country) || fits(lines[0], lines[1], c, s, zip, country) || fits(lines[0], lines[1], c, s, country, zip) {
+					return true
+				}
+			}
 		}
 	}
 	return false

@@ -24,13 +24,17 @@ type memRepo struct {
 	failSave  func(n int, after domain.Payout) error // test hook: fail the n-th Save
 	checked   map[id.ID]time.Time
 	staleGet  *domain.Payout // test hook: the next Get returns this old copy once, as a racing reader would see
+	onList    func()         // test hook: runs after a successful List (e.g. to cancel mid-step)
 }
 
 func newMemRepo() *memRepo {
 	return &memRepo{rows: map[id.ID]domain.Payout{}, checked: map[id.ID]time.Time{}}
 }
 
-func (r *memRepo) MarkChecked(_ context.Context, payout id.ID, at time.Time) error {
+func (r *memRepo) MarkChecked(ctx context.Context, payout id.ID, at time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err // as the PostgreSQL adapter does
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.checked[payout] = at
@@ -60,7 +64,10 @@ func (r *memRepo) find(f func(domain.Payout) bool) (domain.Payout, error) {
 	return domain.Payout{}, app.ErrNotFound
 }
 
-func (r *memRepo) Get(_ context.Context, i id.ID) (domain.Payout, error) {
+func (r *memRepo) Get(ctx context.Context, i id.ID) (domain.Payout, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Payout{}, err // as the PostgreSQL adapter does
+	}
 	r.mu.Lock()
 	if r.staleGet != nil && r.staleGet.ID == i {
 		p := *r.staleGet
@@ -78,7 +85,10 @@ func (r *memRepo) GetByClaimKey(_ context.Context, k string) (domain.Payout, err
 	return r.find(func(p domain.Payout) bool { return p.ClaimKey == k })
 }
 
-func (r *memRepo) Save(_ context.Context, before, after domain.Payout) error {
+func (r *memRepo) Save(ctx context.Context, before, after domain.Payout) error {
+	if err := ctx.Err(); err != nil {
+		return err // as the PostgreSQL adapter does
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.saves++
@@ -108,8 +118,14 @@ func (r *memRepo) Count(ctx context.Context, f app.ListFilter) (int, error) {
 	return len(ps), err
 }
 
-func (r *memRepo) List(_ context.Context, f app.ListFilter) ([]domain.Payout, error) {
+func (r *memRepo) List(ctx context.Context, f app.ListFilter) ([]domain.Payout, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err // as the PostgreSQL adapter does
+	}
 	r.mu.Lock()
+	if hook := r.onList; hook != nil {
+		defer hook() // deferred first, so it runs after the Unlock below: a hook may call back in
+	}
 	defer r.mu.Unlock()
 	r.lastLimit = f.Limit
 	var out []domain.Payout

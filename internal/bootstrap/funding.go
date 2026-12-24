@@ -81,13 +81,7 @@ func BuildFunding(pool *pgxpool.Pool, cfg Config, core *Core, log *slog.Logger, 
 	return &Funding{
 		Service: svc, ledger: led,
 		webhook: &webhook.Handler{Verifier: provider, Notes: svc, Log: log},
-		api: &api.Handler{Funding: svc, Log: log, Authenticate: func(ctx context.Context, token string) (id.ID, error) {
-			p, err := core.Identity.Authenticate(ctx, token)
-			if errors.Is(err, identityapp.ErrSessionInvalid) {
-				return id.ID{}, api.ErrUnauthenticated
-			}
-			return p.Party, err
-		}},
+		api:     &api.Handler{Funding: svc, Log: log, Authenticate: core.authenticate(api.ErrUnauthenticated)},
 	}, nil
 }
 
@@ -131,7 +125,9 @@ func (c fundingCustomers) Customer(ctx context.Context, party id.ID) (fundingapp
 		return fundingapp.Customer{}, err
 	}
 	return fundingapp.Customer{FullName: who.FullName, DateOfBirth: who.DateOfBirth, DocumentType: who.DocumentType,
-		DocumentNumber: who.DocumentNumber, Address: who.Address, Country: who.Country, Email: email, Phone: phone}, nil
+		DocumentNumber: who.DocumentNumber, Country: who.Country, Email: email, Phone: phone,
+		Address: fundingdomain.Address{Line1: who.Address.Line1, Line2: who.Address.Line2, City: who.Address.City,
+			State: who.Address.State, PostalCode: who.Address.PostalCode, Country: who.Address.Country}}, nil
 }
 
 type fundingEligibility struct{ svc *eligapp.Service }

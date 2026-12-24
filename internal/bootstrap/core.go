@@ -51,7 +51,8 @@ type Core struct {
 	Compliance  *complianceapp.Service
 	Eligibility *eligapp.Service
 
-	relay notify.Relay
+	relay   notify.Relay
+	limiter *ratelimit.Limiter
 }
 
 // tiers that carry limits; tier 0 may not move money at all.
@@ -192,7 +193,8 @@ func BuildCore(ctx context.Context, pool *pgxpool.Pool, cfg Config, log *slog.Lo
 	})
 	return &Core{
 		Identity: ident, Staff: staff, Approval: approval, Controls: controls, Compliance: compliance, Eligibility: elig,
-		relay: notify.Relay{Store: outbox.New(pool), Keys: keys, Sender: pv.Sender, Clock: clk, Log: log},
+		limiter: limiter,
+		relay:   notify.Relay{Store: outbox.New(pool), Keys: keys, Sender: pv.Sender, Clock: clk, Log: log},
 	}, nil
 }
 

@@ -7,10 +7,10 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/kwegofx/kwegofx/internal/funding/app"
 	"github.com/kwegofx/kwegofx/internal/funding/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/httpx"
 	"github.com/kwegofx/kwegofx/internal/platform/id"
 	"github.com/kwegofx/kwegofx/internal/platform/problem"
 )
@@ -32,14 +32,14 @@ type Handler struct {
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /funding/accounts", h.authed(h.list))
-	mux.HandleFunc("POST /funding/accounts", h.authed(h.create))
+	mux.HandleFunc("GET /v1/funding/accounts", h.authed(h.list))
+	mux.HandleFunc("POST /v1/funding/accounts", h.authed(h.create))
 }
 
 func (h *Handler) authed(next func(http.ResponseWriter, *http.Request, id.ID)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || token == "" {
+		token, ok := httpx.Bearer(r)
+		if !ok {
 			problem.Write(w, problem.Unauthenticated)
 			return
 		}
@@ -90,29 +90,19 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, party id.ID) {
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request, party id.ID) {
 	// Required by convention but not stored: this operation is idempotent per party (ADR 0009).
-	if r.Header.Get("Idempotency-Key") == "" {
-		problem.Write(w, problem.IdempotencyNeeded)
+	if !httpx.RequireIdempotencyKey(w, r) {
 		return
 	}
 	var in struct {
 		BirthPlace      string `json:"birth_place"`
-		Street          string `json:"street"`
-		City            string `json:"city"`
-		PostCode        string `json:"post_code"`
-		State           string `json:"state"`
-		Country         string `json:"country"`
 		DocumentCountry string `json:"document_country"`
 		DocumentExpiry  string `json:"document_expiry"`
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&in); err != nil {
-		problem.Write(w, problem.New("bad_request", http.StatusBadRequest, "The request could not be read"))
+	if !httpx.ReadJSON(w, r, &in) {
 		return
 	}
 	a, err := h.Funding.RequestAccount(r.Context(), party, domain.Details{
-		BirthPlace: in.BirthPlace, Street: in.Street, City: in.City, PostCode: in.PostCode, State: in.State,
-		Country: in.Country, DocumentCountry: in.DocumentCountry, DocumentExpiry: in.DocumentExpiry,
+		BirthPlace: in.BirthPlace, DocumentCountry: in.DocumentCountry, DocumentExpiry: in.DocumentExpiry,
 	})
 	if err != nil {
 		h.fail(w, err)
@@ -141,6 +131,8 @@ func (h *Handler) fail(w http.ResponseWriter, err error) {
 		problem.Write(w, problem.NotEligible)
 	case errors.Is(err, domain.ErrInvalid):
 		problem.Write(w, problem.Validation)
+	case errors.Is(err, domain.ErrAddressUnsupported):
+		problem.Write(w, problem.AddressUnsupported)
 	case errors.Is(err, domain.ErrConcurrent):
 		problem.Write(w, problem.Conflict)
 	default:

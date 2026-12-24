@@ -4,6 +4,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -41,12 +42,27 @@ func (s *Store) InsertCase(ctx context.Context, c domain.Case, sealed string, e 
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `INSERT INTO compliance.cases (id,party_id,target_tier,status,provider_ref,pii_sealed,submitted_at,last_polled_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now())`,
-		c.ID, c.Party, int(c.Target), string(c.Status), c.ProviderRef, sealed, c.SubmittedAt); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO compliance.cases (id,party_id,target_tier,status,provider_ref,pii_sealed,submitted_at,last_polled_at,idempotency_key)
+	  VALUES ($1,$2,$3,$4,$5,$6,$7,now(),NULLIF($8,''))`,
+		c.ID, c.Party, int(c.Target), string(c.Status), c.ProviderRef, sealed, c.SubmittedAt, c.IdempotencyKey); err != nil {
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.ConstraintName == "cases_idempotency" {
+			return domain.ErrDuplicateKey
+		}
 		if isUnique(err) {
 			return domain.ErrCaseOpen
 		}
 		return err
+	}
+	// Counted after the insert, in its transaction: only a case that opens counts, and two cannot
+	// open at once (cases_one_open), so the count cannot be raced past.
+	var opened int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM compliance.cases WHERE party_id=$1 AND submitted_at > $2`,
+		c.Party, c.SubmittedAt.Add(-24*time.Hour)).Scan(&opened); err != nil {
+		return err
+	}
+	if opened > domain.SubmissionsPerDay {
+		return domain.ErrDailyLimit
 	}
 	if err := addEvent(ctx, tx, e); err != nil {
 		return err
@@ -86,6 +102,16 @@ func scanCase(row pgx.Row) (domain.Case, string, error) {
 
 func (s *Store) GetCase(ctx context.Context, cid id.ID) (domain.Case, string, error) {
 	return scanCase(s.pool.QueryRow(ctx, `SELECT `+caseCols+` FROM compliance.cases WHERE id=$1`, cid))
+}
+
+func (s *Store) CaseByKey(ctx context.Context, party id.ID, key string) (domain.Case, error) {
+	c, _, err := scanCase(s.pool.QueryRow(ctx, `SELECT `+caseCols+` FROM compliance.cases WHERE party_id=$1 AND idempotency_key=$2`, party, key))
+	return c, err
+}
+
+func (s *Store) LatestCase(ctx context.Context, party id.ID) (domain.Case, error) {
+	c, _, err := scanCase(s.pool.QueryRow(ctx, `SELECT `+caseCols+` FROM compliance.cases WHERE party_id=$1 ORDER BY submitted_at DESC, id DESC LIMIT 1`, party))
+	return c, err
 }
 
 func (s *Store) ApprovedCase(ctx context.Context, party id.ID) (domain.Case, string, error) {

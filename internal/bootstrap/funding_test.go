@@ -51,6 +51,7 @@ type fakeCJ struct {
 	fail    int      // creates to fail before the provider records anything
 	sent    []string // every clientOrder a create carried
 	payins  map[string]payin
+	report  string // the transaction report's rows, as JSON
 }
 
 func (f *fakeCJ) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +67,8 @@ func (f *fakeCJ) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.Contains(r.URL.Path, "/status/refund/"):
 		_, _ = fmt.Fprintf(w, `{"orderReference":%q,"status":"captured"}`, last)
+	case r.URL.Path == "/v7/gate/reports/transactionReport":
+		_, _ = fmt.Fprintf(w, `{"requestReference":"r","report":[%s]}`, f.report)
 	case r.Method == http.MethodPost:
 		var in struct {
 			ClientOrder string `json:"clientOrder"`
@@ -153,7 +156,7 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 	deliver()
 	must(core.Identity.VerifyPhone(ctx, party, box.last["+447700900123"]))
 	_, err = core.Compliance.Submit(ctx, party, compliancedomain.Tier2, compliancedomain.Submission{FullName: "Ada Lovelace",
-		DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1234567", Address: "12 Analytical Row, London N1 7AA"})
+		DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1234567", Address: compliancedomain.Address{Line1: "12 Analytical Row", City: "London", PostalCode: "N1 7AA", Country: "GB"}})
 	must(err)
 	// Tokens are measured on the same clock, so sign in again after the advances.
 	tok, err = core.Identity.Login(ctx, email, pw, "test")
@@ -191,13 +194,13 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 		return res.StatusCode, string(raw)
 	}
 	idem := http.Header{"Idempotency-Key": {"k-1"}}
-	const request = `{"birth_place":"London","street":"12 Analytical Row","city":"London","post_code":"N1 7AA","country":"GB","document_country":"GB","document_expiry":"2031-01-01"}`
-	create := func() (int, string) { return call("POST", "/funding/accounts", tok.Access, request, idem) }
+	const request = `{"birth_place":"London","document_country":"GB","document_expiry":"2031-01-01"}`
+	create := func() (int, string) { return call("POST", "/v1/funding/accounts", tok.Access, request, idem) }
 
-	if code, _ := call("POST", "/funding/accounts", "", request, idem); code != http.StatusUnauthorized {
+	if code, _ := call("POST", "/v1/funding/accounts", "", request, idem); code != http.StatusUnauthorized {
 		t.Fatalf("no token: %d", code)
 	}
-	if code, _ := call("POST", "/funding/accounts", tok.Access, request, nil); code != http.StatusBadRequest {
+	if code, _ := call("POST", "/v1/funding/accounts", tok.Access, request, nil); code != http.StatusBadRequest {
 		t.Fatalf("no idempotency key: %d", code)
 	}
 	if code, _ := create(); code != http.StatusForbidden || cj.created != 0 {
@@ -284,7 +287,7 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 	sweep()
 	tok, err = core.Identity.Login(ctx, email, pw, "test") // the access token has aged out
 	must(err)
-	code, body = call("GET", "/funding/accounts", tok.Access, "", nil)
+	code, body = call("GET", "/v1/funding/accounts", tok.Access, "", nil)
 	if code != http.StatusOK || !strings.Contains(body, iban) || strings.Contains(body, "GB00FAKE") {
 		t.Fatalf("the IBAN is the one the provider reports when asked: %d %s", code, body)
 	}
@@ -416,10 +419,10 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 	must(core.Identity.VerifyEmail(ctx, other, box.last[other], pw))
 	bob, err := core.Identity.Login(ctx, other, pw, "test")
 	must(err)
-	if code, body := call("GET", "/funding/accounts", bob.Access, "", nil); code != http.StatusOK || strings.Contains(body, iban) {
+	if code, body := call("GET", "/v1/funding/accounts", bob.Access, "", nil); code != http.StatusOK || strings.Contains(body, iban) {
 		t.Fatalf("another customer's view: %d %s", code, body)
 	}
-	if code, _ := call("POST", "/funding/accounts", bob.Access, request, idem); code != http.StatusForbidden {
+	if code, _ := call("POST", "/v1/funding/accounts", bob.Access, request, idem); code != http.StatusForbidden {
 		t.Fatalf("not on the pilot list: %d", code)
 	}
 
@@ -431,12 +434,43 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 	sweep()
 	expect("late", "credited", "", 125_000)
 
+	// A deposit nobody announced is found in the provider's report, proved and credited; the next
+	// comparison closes the difference.
+	cj.set("unannounced", final)
+	cj.mu.Lock()
+	cj.report = `{"orderReference":"unannounced","transactionType":"Payin","operStatus":"captured","amount":250.00,"currency":"GBP"}`
+	cj.mu.Unlock()
+	reconcile := func() {
+		t.Helper()
+		clk.Advance(time.Hour)
+		if jobs[2].Name != "funding_reconcile" {
+			t.Fatal(jobs[2].Name)
+		}
+		must(jobs[2].Run(ctx))
+	}
+	open2 := func() (n int) {
+		t.Helper()
+		must(pool.QueryRow(ctx, `SELECT count(*) FROM funding.differences WHERE resolved_at IS NULL AND order_reference='unannounced'`).Scan(&n))
+		return n
+	}
+	// Credited orders the report leaves out are asked about one by one, and stand.
+	reconcile()
+	if balance() != 125_000 || open2() != 1 {
+		t.Fatalf("the report itself must not credit: balance %d, open %d", balance(), open2())
+	}
+	sweep()
+	expect("unannounced", "credited", "", 150_000)
+	reconcile()
+	if open2() != 0 {
+		t.Fatal("the difference stayed open after the credit")
+	}
+
 	// A reversal is flagged for a person, never taken back automatically.
 	must(jobs[1].Run(ctx))
 	cj.set("late", with(func(p *payin) { p.status = "returned" }))
 	announce("late")
 	sweep()
-	expect("late", "credited", "reversal_reported", 125_000)
+	expect("late", "credited", "reversal_reported", 150_000)
 	if err := jobs[1].Run(ctx); err == nil {
 		t.Fatal("the audit must report a reversal")
 	}
@@ -446,7 +480,7 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 		t.Fatal("refund webhook")
 	}
 	sweep()
-	expect("typed-only", "credited", "reversal_reported", 125_000)
+	expect("typed-only", "credited", "reversal_reported", 150_000)
 
 	// The database itself refuses to change what was credited.
 	if _, err := pool.Exec(ctx, `UPDATE funding.payins SET amount=1 WHERE order_reference='pay-1'`); err == nil {

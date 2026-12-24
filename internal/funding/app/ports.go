@@ -51,6 +51,16 @@ type Store interface {
 	DuePayins(ctx context.Context, now time.Time, limit int) ([]domain.Payin, error)
 	UpdatePayin(ctx context.Context, before, after domain.Payin, nextCheck *time.Time, now time.Time) error
 	CreditedSince(ctx context.Context, since time.Time) ([]domain.Payin, error)
+	// PayinByOrder fails with domain.ErrNotFound for an order we have not recorded.
+	PayinByOrder(ctx context.Context, provider, orderReference string) (domain.Payin, error)
+	// ReconciledUntil is the end of the latest period compared; zero before the first.
+	ReconciledUntil(ctx context.Context, provider string) (time.Time, error)
+	// CreditedBetween lists the payins credited from from until to.
+	CreditedBetween(ctx context.Context, from, to time.Time) ([]domain.Payin, error)
+	// SaveReconciliation records the run, opens or refreshes its differences, closes those it
+	// resolved, and closes every "not credited" one whose order is now credited as reported.
+	SaveReconciliation(ctx context.Context, provider string, r Reconciliation) error
+	OpenDifferences(ctx context.Context, provider string) ([]OpenDifference, error)
 	// StuckPayins counts money-bearing or unresolved payins older than the cutoff.
 	StuckPayins(ctx context.Context, before time.Time) (int, error)
 }
@@ -67,6 +77,7 @@ type IBANRequest struct {
 	BirthDate      string
 	DocumentType   string
 	DocumentNumber string
+	Address        domain.Address
 	Details        domain.Details
 }
 
@@ -88,6 +99,10 @@ type Provider interface {
 	CreateIBAN(ctx context.Context, r IBANRequest) (IBANResult, error)
 	IBANStatus(ctx context.Context, clientOrder string) (IBANResult, error)
 	Payin(ctx context.Context, orderReference string) (domain.Evidence, error)
+	// Report is the provider's transaction report for the period, at most seven days.
+	Report(ctx context.Context, from, to time.Time) ([]domain.ReportEntry, error)
+	// RefundedOrder is the order a refund was made against.
+	RefundedOrder(ctx context.Context, refundReference string) (string, error)
 	// RefundDeclined asks about a refund. Only a definite "declined" is true.
 	RefundDeclined(ctx context.Context, refundReference string) (bool, error)
 }
@@ -98,7 +113,7 @@ type Customer struct {
 	DateOfBirth    string
 	DocumentType   string
 	DocumentNumber string
-	Address        string
+	Address        domain.Address
 	Country        string
 	Email          string
 	Phone          string

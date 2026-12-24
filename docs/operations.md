@@ -9,11 +9,33 @@ Worker exposes `/metrics` and `/healthz` on `KWEGO_METRICS_ADDR` (loopback only;
 | `payout_stuck_uncertain > 0` | Provider outcome unknown past the grace window | Check the provider by claim key; request a staff resolution |
 | `payout_parked > 0` | Returned funds sit in suspense | Request `release_suspense` once the wallet is usable |
 | `payout_audit_discrepancies > 0` | Posted journals disagree with payout state | Page. Do not fix by hand; investigate, then resolve through staff flow |
+| `ledger_balance_discrepancies > 0` | A materialised balance differs from the sum of its entries (`ledger_verify`, every `KWEGO_AUDIT_EVERY`); the account ids are in the error log | Page. Freeze money movement on those accounts (`payout.enabled`, `funding.enabled` off if widespread); never edit a balance by hand; find the posting that diverged |
 | `time() - job_last_success_timestamp_seconds{job} > 3 * interval` | A job stopped | Check worker logs |
 | `rate(payout_sweep_errors_total[15m]) > 0` | Sweep steps failing | Check logs, provider reachability |
 | `rate(payout_audit_errors_total[1h]) > 0` | Audit cannot run | Check database |
 
 Other series: `payout_sweep_progress_total{step}`, `payout_audit_checked`, `job_runs_total`, `job_failures_total`, `job_last_run_duration_seconds`.
+
+## Logs
+
+Every command logs one line per event to stdout in NestJS's layout and to a daily file, Laravel-style:
+
+```
+[Kwego] 4120  - 12/10/2026, 2:05:09 PM   ERROR [worker] job failed job=sweep err="provider timeout" +42ms
+logs/worker-2026-12-10.log:
+[2026-12-10 14:05:09] worker.ERROR: job failed {"job":"sweep","err":"provider timeout"}
+```
+
+`KWEGO_LOG_LEVEL` (debug|info|warn|error), `KWEGO_LOG_FORMAT` (`nest`, or `json` when a shipper parses stdout: the default changed from JSON to `nest`, so set `json` wherever stdout is parsed), `KWEGO_LOG_DIR` (default `logs` in the working directory, `off` to disable: use it on a read-only filesystem), `KWEGO_LOG_DAYS` (files kept per command, default 14, 0 keeps all). Files are mode 0600, one per command per local day; a new file starts with the first line after midnight. When the default directory cannot be created (read-only or unwritable working directory) the process logs to the console only and says so once on stderr; a directory you set explicitly must work or the process refuses to start. In `json` format the file is still written unless `KWEGO_LOG_DIR=off`. If the next day's file cannot be opened, the process says so once on stderr and keeps writing to the previous day's file. Colour is on only when stdout is a terminal and `NO_COLOR` is unset. Values of sensitive keys (anything containing `password`, `secret`, `token`, `authorization`, `cookie`, `api_key`, and exact keys such as `pin`, `otp`, `account_number`, `iban`, `nin`, `bvn`, `email`, `phone`, `address`, `body`) are written as `[redacted]` in every format; this is a backstop, so log ids and codes, not personal data, in the first place. Give a log line its Nest `[Context]` with `log.With("context", "Name")`.
+
+## Stopping
+
+`api`, `worker` and `sandbox` stop gracefully on SIGTERM or Ctrl-C; a second signal kills at once.
+
+- **api**: `/readyz` starts failing immediately, the server keeps serving for `KWEGO_SHUTDOWN_DRAIN` (set it to your load balancer's deregistration delay, e.g. 5s on Kubernetes), then refuses new connections and gives in-flight requests `KWEGO_SHUTDOWN_GRACE` (default 30s, the api's write timeout). The database pool closes only after that. Exits 1 if the grace ran out with requests still in flight (their connections are cut; waiting for the pool to close is bounded to 5s more).
+- **worker**: no new job run starts, and runs in flight are told to stop at once, so a sweep claims no further payout. A step already made irreversible (a provider call after its claim, and recording its outcome) runs to completion on its own bounded context. The worker waits up to `KWEGO_SHUTDOWN_GRACE` for the runs to return, but never less than a claimed payout's longest detached step (claim write + provider call + record + re-read, plus 5s: 65s at the payout defaults). Runs still going after that are left behind; the worker logs it and exits 1, and the next start (or the stale-submitting sweep) picks their work up. The message relay finishes the send in progress (at most 30s) and starts no other; untried messages go out after their 2-minute lease. `/metrics` stays up until the jobs have stopped.
+
+A request still running at the end of the api's grace is cut; keep `KWEGO_SHUTDOWN_GRACE` at or above the 30s write timeout. Set the orchestrator's kill timeout (`terminationGracePeriodSeconds`) above drain + grace + 5s for the api (bounded pool close) and the worker's effective grace + 10s (metrics shutdown and pool close): at least 75s with the defaults.
 
 ## Webhooks
 
@@ -72,7 +94,19 @@ Vendor console setup before going live: publish the two Didit workflows and the 
 
 Off unless the `KWEGO_CLEARJUNCTION_*` base URL, key, password and postback URL and `KWEGO_FUNDING_IBAN_KEY` are set (with the encryption keys). Clear Junction accepts calls only from allow-listed IP addresses, and rejects a request whose clock is more than 5 minutes off. To open it for a pilot: run `cmd/provision`; point Clear Junction's payin, refund and allocation notifications at `POST /webhooks/funding/clearjunction`; list staff party ids in `KWEGO_FUNDING_PILOT_PARTIES`; set the `fund_credit.limit.t2.gbp` and `eur` controls; then open `funding.enabled` (both need a second person). Read ADR 0009 first: it lists what must be confirmed in the sandbox.
 
-Jobs: `funding_sweep` follows up accounts and payins; `funding_audit` fails when a credited payin does not match the ledger or was reported reversed, and warns about payins held for over an hour.
+Jobs: `funding_sweep` follows up accounts and payins; `funding_audit` fails when a credited payin does not match the ledger or was reported reversed, and warns about payins held for over an hour. `funding_reconcile` (every `KWEGO_AUDIT_EVERY`) compares the provider's transaction report with our records and fails while a difference is open:
+
+```sql
+SELECT order_reference, kind, amount, currency, first_seen_at FROM funding.differences WHERE resolved_at IS NULL;
+```
+
+| Difference | Meaning and action |
+| --- | --- |
+| `not_credited` | The provider completed a deposit we have not credited. See the payin's held reason below; it closes when credited. If it is held as `refund_announced`, confirm in the provider statement that the payer got everything back; nothing closes it yet. |
+| `amount_mismatch` | We credited a different amount from the one reported. Compare with the provider statement. |
+| `reversed_after_credit`, `provider_reversal` | The money went back at the provider. Recover by hand through the four-eyes process. |
+| `refund_unchecked`, `credit_unchecked` | The provider could not be asked about a refund or a credit. Retried every run; if it persists, check the worker log and raise with the provider. |
+| `not_confirmed` | A credit the report does not show and the provider does not confirm. Raise with the provider before anything else. |
 
 | Held reason (`funding.payins.reason`) | Meaning and action |
 | --- | --- |

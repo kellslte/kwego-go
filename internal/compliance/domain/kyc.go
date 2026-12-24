@@ -36,18 +36,25 @@ var (
 	ErrNotFound      = errors.New("compliance: not found")
 	ErrNotReviewable = errors.New("compliance: the case is not waiting for review")
 	ErrConcurrent    = errors.New("compliance: the record changed underneath us")
+	ErrDuplicateKey  = errors.New("compliance: a case already carries this idempotency key")
+	// ErrDailyLimit: the party opened SubmissionsPerDay cases in the last day. Each may call a
+	// paid provider.
+	ErrDailyLimit = errors.New("compliance: too many verifications opened today")
 )
+
+// SubmissionsPerDay is how many cases a party may open in any 24 hours.
+const SubmissionsPerDay = 5
 
 // Submission is personal data. It is only ever held in memory, passed to a provider, and sealed
 // for storage; it is never logged and never part of a Case.
 type Submission struct {
 	FullName       string
-	DateOfBirth    string // YYYY-MM-DD
-	Country        string // ISO 3166-1 alpha-2
-	DocumentType   string // required for tier 2
-	DocumentNumber string // required for tier 2
-	Address        string // required for tier 2
-	NationalID     string // required for Nigeria: the 11-digit NIN
+	DateOfBirth    string  // YYYY-MM-DD
+	Country        string  // ISO 3166-1 alpha-2
+	DocumentType   string  // required for tier 2
+	DocumentNumber string  // required for tier 2
+	Address        Address // required for tier 2
+	NationalID     string  // required for Nigeria: the 11-digit NIN
 }
 
 func (s Submission) Validate(target Tier, now time.Time) error {
@@ -63,7 +70,9 @@ func (s Submission) Validate(target Tier, now time.Time) error {
 		return ErrInvalid
 	}
 	if target >= Tier2 {
-		if s.DocumentType == "" || s.DocumentNumber == "" || len(s.DocumentNumber) > 50 || strings.TrimSpace(s.Address) == "" || len(s.Address) > 300 {
+		if s.DocumentType == "" || s.DocumentNumber == "" || len(s.DocumentNumber) > 50 || s.Address.Validate() != nil ||
+			s.Address.Country != s.Country { // the residence verification was routed by
+
 			return ErrInvalid
 		}
 	}
@@ -85,10 +94,12 @@ type Case struct {
 	// AssuredTier is what the provider already verified (0 = nothing yet). Once set, only screening
 	// (or a person) is left, so a retry must not call, and pay, the provider again.
 	AssuredTier Tier
-	Reason      string // reason code, never personal data
-	SubmittedAt time.Time
-	DecidedAt   *time.Time
-	Version     int64
+	// IdempotencyKey is the client's key for the submission that opened the case, if any.
+	IdempotencyKey string
+	Reason         string // reason code, never personal data
+	SubmittedAt    time.Time
+	DecidedAt      *time.Time
+	Version        int64
 }
 
 func NewCase(cid, party id.ID, target Tier, now time.Time) (Case, error) {

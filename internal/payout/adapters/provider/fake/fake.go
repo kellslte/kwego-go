@@ -42,6 +42,8 @@ type Provider struct {
 	blankRefs bool
 	// Hook runs inside Submit before it answers; tests use it to widen race windows.
 	Hook func()
+	// LookupHook runs inside Lookup before it checks its context; tests use it to end that context mid-call.
+	LookupHook func()
 }
 
 func New() *Provider { return &Provider{records: map[string]*record{}} }
@@ -123,6 +125,9 @@ func (p *Provider) Submit(ctx context.Context, req app.SubmitRequest) (app.Submi
 }
 
 func (p *Provider) Lookup(ctx context.Context, claim string) (app.LookupResult, error) {
+	if p.LookupHook != nil {
+		p.LookupHook()
+	}
 	if err := ctx.Err(); err != nil {
 		return app.LookupResult{}, err
 	}

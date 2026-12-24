@@ -1154,3 +1154,160 @@ func TestVerifyLedgerFindsDriftAndOnlyDrift(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+func TestDetachedStepBoundCoversClaimCallAndRecord(t *testing.T) {
+	if got := app.NewService(app.Deps{}).DetachedStepBound(); got != 60*time.Second {
+		t.Fatalf("defaults: %v", got)
+	}
+	svc := app.NewService(app.Deps{Config: app.Config{SubmitTimeout: 7 * time.Second, RecordTimeout: 2 * time.Second}})
+	if got := svc.DetachedStepBound(); got != 13*time.Second {
+		t.Fatalf("custom: %v", got)
+	}
+}
+
+// Review finding: a shutdown ends a sweep quietly; it does not fail every remaining payout,
+// and the tail counts (which would fail on a cancelled context) are skipped, not counted as errors.
+func TestCancelledSweepStopsQuietlyAndSubmitsNothing(t *testing.T) {
+	e := newEnv(t)
+	a, b := e.reserved(1000), e.reserved(500)
+	e.clk.Advance(time.Minute)
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := e.repo.List(cctx, app.ListFilter{}); err == nil {
+		t.Fatal("the fake repository must refuse a cancelled context, as PostgreSQL does")
+	}
+	if r := e.svc.Sweep(cctx); r.Errors != 0 || r.Submitted != 0 || !r.Interrupted {
+		t.Fatalf("sweep %+v", r)
+	}
+	e.wantState(a.ID, domain.Reserved)
+	e.wantState(b.ID, domain.Reserved)
+}
+
+// Review finding: cancellation in the middle of a step stops the pass without counting errors,
+// and the result says it was cut short.
+func TestSweepCancelledMidStepIsInterruptedNotFailed(t *testing.T) {
+	e := newEnv(t)
+	first, second := e.reserved(1000), e.reserved(500)
+	e.clk.Advance(time.Minute)
+	e.withConfig(app.Config{SubmitTimeout: 2 * time.Second, SweepPageSize: 1}) // one payout per page
+	cctx, cancel := context.WithCancel(ctx)
+	e.repo.onList = func() {
+		if e.repo.state(first.ID) == domain.Submitted || e.repo.state(second.ID) == domain.Submitted {
+			cancel() // one payout went out; the shutdown lands before the next page
+		}
+	}
+	r := e.svc.Sweep(cctx)
+	if r.Errors != 0 || !r.Interrupted || r.Submitted != 1 {
+		t.Fatalf("sweep %+v", r)
+	}
+	if e.repo.state(first.ID) == domain.Submitted && e.repo.state(second.ID) == domain.Submitted {
+		t.Fatal("both payouts were submitted after the shutdown")
+	}
+}
+
+// Review finding: a lookup cut by shutdown does not back the payout off (nothing was asked),
+// but one cut by the job's deadline does, so a hanging payout cannot use up every pass.
+func TestReconcileBacksOffOnDeadlineButNotOnShutdown(t *testing.T) {
+	e := newEnv(t)
+	p := e.reserved(1000)
+	if err := e.svc.SubmitPayout(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	checked := func() bool { e.repo.mu.Lock(); defer e.repo.mu.Unlock(); _, ok := e.repo.checked[p.ID]; return ok }
+
+	cancelled, cancel := context.WithCancel(ctx)
+	e.prov.LookupHook = cancel // the shutdown lands while the lookup is in flight
+	_, _ = e.svc.Reconcile(cancelled, p.ID)
+	if checked() {
+		t.Fatal("a lookup cut by shutdown backed the payout off")
+	}
+
+	e.prov.SetLookupError(errors.New("down")) // so the lookup fails however fast its context learns of the expiry
+	expiring := newDeadlineCtx(ctx)
+	e.prov.LookupHook = expiring.expire // the job deadline lands mid-lookup, deterministically
+	_, _ = e.svc.Reconcile(expiring, p.ID)
+	if !checked() {
+		t.Fatal("a lookup cut by the job deadline did not back the payout off")
+	}
+}
+
+// Review finding: a submit that completes after the shutdown is still counted, through the
+// detached re-read, and the pass reports itself cut short.
+func TestSweepCountsASubmitThatFinishesAfterShutdown(t *testing.T) {
+	e := newEnv(t)
+	p := e.reserved(1000)
+	e.clk.Advance(time.Minute)
+	cctx, cancel := context.WithCancel(ctx)
+	e.prov.Hook = cancel // the shutdown lands during the provider call
+	r := e.svc.Sweep(cctx)
+	if r.Submitted != 1 || r.Errors != 0 || !r.Interrupted {
+		t.Fatalf("sweep %+v", r)
+	}
+	e.wantState(p.ID, domain.Submitted)
+}
+
+// deadlineCtx is a context whose deadline passes exactly when the test says so.
+type deadlineCtx struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newDeadlineCtx(parent context.Context) *deadlineCtx {
+	return &deadlineCtx{Context: parent, done: make(chan struct{})}
+}
+
+func (c *deadlineCtx) expire()               { c.once.Do(func() { close(c.done) }) }
+func (c *deadlineCtx) Done() <-chan struct{} { return c.done }
+func (c *deadlineCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// Review finding: a contradiction found by a submit that finishes after the shutdown is still
+// counted as an error, not filed as "cut short": it needs a person.
+func TestSweepCountsAContradictionFoundAfterShutdown(t *testing.T) {
+	e := newEnv(t)
+	e.prov.SetMode(fake.Reject)
+	p := e.reserved(600)
+	e.clk.Advance(time.Minute)
+	cctx, cancel := context.WithCancel(ctx)
+	e.prov.Hook = func() { // shutdown, and a webhook settles it, while Submit is in flight
+		e.prov.Hook = nil
+		cancel()
+		if err := e.svc.ApplyProviderEvent(ctx, app.ProviderEvent{Provider: "fake", ClaimKey: p.ClaimKey, Settled: true, Reference: "w"}); err != nil {
+			t.Error(err)
+		}
+	}
+	if r := e.svc.Sweep(cctx); r.Errors != 1 {
+		t.Fatalf("sweep %+v", r)
+	}
+	e.wantState(p.ID, domain.Settled)
+}
+
+// Review finding: an error that a shutdown causes but does not itself look like a cancellation
+// (here a policy check that answers "unavailable") is not counted as a sweep failure.
+func TestSweepDoesNotCountAnEligibilityCheckCutByShutdown(t *testing.T) {
+	e := newEnv(t)
+	p := e.reserved(1000)
+	e.clk.Advance(time.Minute)
+	cctx, cancel := context.WithCancel(ctx)
+	e.svc = app.NewService(app.Deps{Repo: e.repo, Ledger: e.led, Providers: fake.Registry{"fake": e.prov}, Quotes: e.qs,
+		Beneficiary: e.bens, Eligibility: cancellingPolicy(cancel), Clock: e.clk, IDs: e.ids})
+	if r := e.svc.Sweep(cctx); r.Errors != 0 || !r.Interrupted {
+		t.Fatalf("sweep %+v", r)
+	}
+	e.wantState(p.ID, domain.Reserved)
+}
+
+// cancellingPolicy is a policy check that is cut by a shutdown while it runs.
+type cancellingPolicy context.CancelFunc
+
+func (c cancellingPolicy) Check(context.Context, id.ID, string, money.Money) error {
+	c()
+	return context.Canceled
+}

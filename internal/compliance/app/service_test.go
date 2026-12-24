@@ -480,7 +480,7 @@ func TestNigerianSubmissionNeedsAnElevenDigitNIN(t *testing.T) {
 
 func TestTierTwoIsNeverApprovedByTheProviderAlone(t *testing.T) {
 	e, _ := setup(t)
-	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: "1 High St"}
+	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: domain.Address{Line1: "1 High Street", City: "London", PostalCode: "N1 1AA", Country: "GB"}}
 	c, err := e.svc.Submit(context.Background(), e.party, domain.Tier2, d2)
 	if err != nil || c.Status != domain.ManualReview || c.Reason != "tier_two_manual_check" || e.tier(t) != domain.Tier0 {
 		t.Fatalf("the typed document number and address are unverified: %+v %v", c, err)
@@ -562,7 +562,7 @@ func TestLosingTheSessionRaceReturnsTheStoredSessionNotOurOwn(t *testing.T) {
 func TestTierTwoIsApprovedOnlyWhenTheProviderChecksCoveredIt(t *testing.T) {
 	e, _ := setup(t)
 	e.kyc.result = app.Result{Outcome: domain.Verified, Assured: domain.Tier2}
-	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: "1 High St"}
+	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: domain.Address{Line1: "1 High Street", City: "London", PostalCode: "N1 1AA", Country: "GB"}}
 	c, err := e.svc.Submit(context.Background(), e.party, domain.Tier2, d2)
 	if err != nil || c.Status != domain.Approved || e.tier(t) != domain.Tier2 {
 		t.Fatalf("%+v %v", c, err)
@@ -770,5 +770,49 @@ func TestARefusalStalesOtherPendingRequests(t *testing.T) {
 	r2 := e.approved(t, "kyc.manual", k.ID.String(), e.staff, a2, string(p1))
 	if err := e.svc.ApplyManual(ctx, r2, a2, k.ID.String(), p1); !errors.Is(err, app.ErrStaleApproval) || e.tier(t) != domain.Tier0 {
 		t.Fatalf("an earlier request approved past the refusal: %v", err)
+	}
+}
+
+// A retried submission finds its first case, however it moved on, and is never paid for twice.
+func TestASubmissionRetriedWithItsKeyIsNotPaidForAgain(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setup(t)
+	e.kyc.result = app.Result{Outcome: domain.Failed, Reason: "doc_mismatch"}
+	first, err := e.svc.SubmitOnce(ctx, e.party, "k-1", domain.Tier1, sub1)
+	if err != nil || first.Status != domain.Rejected {
+		t.Fatalf("%+v %v", first, err)
+	}
+	calls := e.kyc.calls.Load()
+	again, err := e.svc.SubmitOnce(ctx, e.party, "k-1", domain.Tier1, sub1)
+	if err != nil || again.ID != first.ID || e.kyc.calls.Load() != calls {
+		t.Fatalf("a retry opened another case: %+v %v, %d calls", again, err, e.kyc.calls.Load()-calls)
+	}
+	if _, err := e.svc.SubmitOnce(ctx, e.party, "k-1", domain.Tier2, sub1); !errors.Is(err, app.ErrKeyReused) {
+		t.Fatalf("same key, other tier: %v", err)
+	}
+	// A new key is a new submission, and only those count against the daily limit.
+	for i := range 6 {
+		_, err := e.svc.SubmitOnce(ctx, e.party, fmt.Sprintf("n-%d", i), domain.Tier1, sub1)
+		var limited app.RateLimit
+		if i < 4 && err != nil || i >= 4 && !errors.As(err, &limited) {
+			t.Fatalf("submission %d: %v", i, err)
+		}
+	}
+	// Neither a verification in progress nor invalid details reach the limit.
+	e2, _ := setup(t)
+	e2.kyc.result = app.Result{Outcome: domain.Review, Reason: "address_unverified"}
+	if _, err := e2.svc.SubmitOnce(ctx, e2.party, "a", domain.Tier1, sub1); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 8 {
+		if _, err := e2.svc.SubmitOnce(ctx, e2.party, fmt.Sprintf("b-%d", i), domain.Tier1, sub1); !errors.Is(err, domain.ErrCaseOpen) {
+			t.Fatalf("in progress: %v", err)
+		}
+	}
+	if _, err := e2.svc.SubmitOnce(ctx, e2.party, "z", domain.Tier(3), sub1); errors.As(err, new(app.RateLimit)) || err == nil {
+		t.Fatalf("an impossible tier: %v", err)
+	}
+	if _, err := e.svc.SubmitOnce(ctx, id.V7{}.New(), "x", domain.Tier1, domain.Submission{}); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("invalid: %v", err)
 	}
 }

@@ -151,8 +151,16 @@ func putChallenge(ctx context.Context, q execer, ch domain.Challenge) error {
 	return err
 }
 
-func (s *Store) PutChallenge(ctx context.Context, ch domain.Challenge) error {
-	return putChallenge(ctx, s.pool, ch)
+func (s *Store) ReplaceChallenge(ctx context.Context, before *domain.Challenge, ch domain.Challenge) error {
+	if before == nil {
+		tag, err := s.pool.Exec(ctx, `INSERT INTO identity.challenges (id, party_id, purpose, target, code_hash, expires_at, attempts) VALUES ($1,$2,$3,$4,$5,$6,$7)
+		  ON CONFLICT (party_id, purpose) DO NOTHING`, ch.ID, ch.Party, string(ch.Purpose), ch.Target, ch.CodeHash, ch.ExpiresAt, ch.Attempts)
+		return saved(tag, err)
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE identity.challenges SET id=$5, target=$6, code_hash=$7, expires_at=$8, attempts=$9, consumed=false, version=version+1
+	  WHERE party_id=$1 AND purpose=$2 AND id=$3 AND version=$4`,
+		ch.Party, string(ch.Purpose), before.ID, before.Version, ch.ID, ch.Target, ch.CodeHash, ch.ExpiresAt, ch.Attempts)
+	return saved(tag, err)
 }
 
 func (s *Store) LiveChallenge(ctx context.Context, party id.ID, p domain.Purpose) (domain.Challenge, error) {

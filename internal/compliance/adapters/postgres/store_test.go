@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -113,5 +114,38 @@ func TestVerifiedIdentityIsStoredAndNeverUnset(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, `UPDATE compliance.cases SET assured_tier=0`); err == nil {
 		t.Fatal("database allowed un-verifying an identity")
+	}
+}
+
+func TestLatestCaseIsTheNewest(t *testing.T) {
+	ctx := context.Background()
+	st := postgres.NewStore(pgtest.New(t))
+	party := id.V7{}.New()
+	if _, err := st.LatestCase(ctx, party); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("no case: %v", err)
+	}
+	at := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
+	var last domain.Case
+	for i := range 2 {
+		c, err := domain.NewCase(id.V7{}.New(), party, domain.Tier1, at.Add(time.Duration(i)*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.InsertCase(ctx, c, "sealed", app.Event{Party: party, Case: &c.ID, Action: "submitted", At: c.SubmittedAt}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 { // decide it, so that a second may open
+			done, err := c.Apply(domain.Failed, "doc_mismatch", c.SubmittedAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SaveCase(ctx, c, done, app.Event{Party: party, Case: &c.ID, Action: "rejected", At: c.SubmittedAt}, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		last = c
+	}
+	if got, err := st.LatestCase(ctx, party); err != nil || got.ID != last.ID {
+		t.Fatalf("%+v %v", got, err)
 	}
 }

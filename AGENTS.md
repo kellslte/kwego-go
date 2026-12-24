@@ -154,7 +154,7 @@ Local development must not contact real customers. Do not send real emails, SMS,
 
 ## Repository and Git Rules
 
-Intended branch flow once a remote exists:
+Branch flow:
 
 ```
 feature or hotfix branch
@@ -166,7 +166,7 @@ staging
 main
 ```
 
-Today the repository is local-only with no remote. Do not add one, and do not push, until the owner decides where it lives.
+The repository lives at `github.com/kellslte/kwego-go` and is **public**: anything committed is published when pushed, so nothing confidential (internal reports, provider payloads, customer data, credentials) is ever committed. Pushing, merging and opening pull requests still need the owner's explicit, current approval (see "Access Not Authorised by Default"). There is no `staging` branch yet; until there is, `develop` merges into `main` by pull request.
 
 Before editing:
 

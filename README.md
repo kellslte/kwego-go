@@ -27,7 +27,7 @@ Read these in order. Each is short.
 3. [**Add a provider**](#add-a-provider): the step-by-step. A provider is one file (a _dialect_) plus one catalog line. You do not write transport, signing checks, retries, idempotency or state handling; the kit already does.
 4. [**Before you open a PR**](#before-you-open-a-pr): the checklist reviewers use.
 
-Deeper: `docs/adr/` (why), `docs/invariants.md` (what must always hold), `docs/operations.md` (alerts, runbooks), [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md) (working rules).
+Deeper: [`docs/README.md`](docs/README.md) (index), [`docs/spec/platform-spec.md`](docs/spec/platform-spec.md) (the design), [`docs/plan/implementation-plan.md`](docs/plan/implementation-plan.md) (what is built and what is next), `docs/adr/` (why), `docs/invariants.md` (what must always hold), `docs/operations.md` (alerts, runbooks), [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md) (working rules).
 
 ## Quickstart
 
@@ -196,9 +196,6 @@ Run `make check`, `git diff --check`, and a secret scan. Run `/code-review high`
 
 ## Not built yet (be honest in your PR if you depend on these)
 
-- A real vendor adapter (Apaylo, Nuvion): needs owner-supplied sandbox credentials.
-- HTTP and authentication for the staff resolution flow: waits for the auth context.
-- Quotes, beneficiaries and eligibility contexts (ports are wired to fail closed).
-- Outbox relay, webhook inbox archive, OpenAPI.
+The current list is section 1.3 of [`docs/plan/implementation-plan.md`](docs/plan/implementation-plan.md). In short: pricing, beneficiaries, transfers, statements and the notification context; Nuvion and Flutterwave adapters; customer endpoints that move money; the webhook inbox in use; the staff API; the legacy import.
 
 ---

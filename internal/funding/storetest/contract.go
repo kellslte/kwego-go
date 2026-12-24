@@ -128,4 +128,80 @@ func Run(t *testing.T, s app.Store) {
 	if left, err := s.DuePayins(ctx, now.Add(24*time.Hour), 10); err != nil || len(left) != 0 {
 		t.Fatalf("a credited payin is still polled: %v %v", left, err)
 	}
+	reconciliation(t, s, now)
+}
+
+// reconciliation: runs are remembered, differences stay open, and only a missing credit closes
+// itself, when the order is credited with the amount the provider reported. "o-1" is credited
+// with 500 GBP minor units by now.
+func reconciliation(t *testing.T, s app.Store, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p, err := s.PayinByOrder(ctx, "p", "o-1"); err != nil || p.State != domain.Credited {
+		t.Fatalf("by order: %+v %v", p, err)
+	}
+	if _, err := s.PayinByOrder(ctx, "p", "nobody"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("unknown order: %v", err)
+	}
+	if until, err := s.ReconciledUntil(ctx, "p"); err != nil || !until.IsZero() {
+		t.Fatalf("before any run: %v %v", until, err)
+	}
+	p, err := s.PayinByOrder(ctx, "p", "o-1")
+	must(err)
+	paid := p.Amount
+	other := money.New(paid.Minor()+1, paid.Currency())
+	run := app.Reconciliation{From: now.Add(-time.Hour), To: now, At: now, Differences: []domain.Difference{
+		{OrderReference: "o-1", Kind: domain.DiffNotCredited, Amount: other},
+		{OrderReference: "o-1", Kind: domain.DiffReversed, Amount: paid},
+		{OrderReference: "unreadable", Kind: domain.DiffNotCredited},
+	}}
+	must(s.SaveReconciliation(ctx, "p", run))
+	open, err := s.OpenDifferences(ctx, "p")
+	must(err)
+	if len(open) != 3 {
+		t.Fatalf("a different amount must not close a difference: %+v", open)
+	}
+	// The same order reported with the credited amount closes the missing credit only.
+	later := run
+	later.From, later.To, later.At = now, now.Add(time.Hour), now.Add(time.Hour)
+	later.Differences = []domain.Difference{{OrderReference: "o-1", Kind: domain.DiffNotCredited, Amount: paid}}
+	must(s.SaveReconciliation(ctx, "p", later))
+	open, err = s.OpenDifferences(ctx, "p")
+	must(err)
+	if len(open) != 2 || open[0].OrderReference != "o-1" || open[0].Kind != domain.DiffReversed || open[0].Amount != paid ||
+		!open[0].FirstSeen.Equal(now) || open[1].OrderReference != "unreadable" || open[1].Amount.Minor() != 0 {
+		t.Fatalf("open: %+v", open)
+	}
+	if until, err := s.ReconciledUntil(ctx, "p"); err != nil || !until.Equal(later.To) {
+		t.Fatalf("covered: %v %v", until, err)
+	}
+	if made, err := s.CreditedBetween(ctx, now.Add(-time.Hour), now.Add(time.Second)); err != nil || len(made) != 1 {
+		t.Fatalf("credited between: %+v %v", made, err)
+	}
+	if made, err := s.CreditedBetween(ctx, now.Add(-time.Hour), now); err != nil || len(made) != 0 {
+		t.Fatalf("the end of a period is not part of it: %+v %v", made, err)
+	}
+	// A failed lookup opens and closes; nothing a person must look at can be closed.
+	lookup := domain.Difference{OrderReference: "r-9", Kind: domain.DiffRefundUnchecked}
+	third := later
+	third.At, third.Differences = now.Add(2*time.Hour), []domain.Difference{lookup}
+	must(s.SaveReconciliation(ctx, "p", third))
+	third.Differences, third.Resolved = nil, []domain.Difference{lookup}
+	must(s.SaveReconciliation(ctx, "p", third))
+	third.Resolved = []domain.Difference{{OrderReference: "o-1", Kind: domain.DiffReversed}}
+	if err := s.SaveReconciliation(ctx, "p", third); err == nil {
+		t.Fatal("a reversal was closed without a person")
+	}
+	if left, err := s.OpenDifferences(ctx, "p"); err != nil || len(left) != 2 {
+		t.Fatalf("after closing the lookup: %+v %v", left, err)
+	}
+	if elsewhere, err := s.OpenDifferences(ctx, "q"); err != nil || len(elsewhere) != 0 {
+		t.Fatalf("another provider: %+v %v", elsewhere, err)
+	}
 }

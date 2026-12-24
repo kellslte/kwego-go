@@ -8,18 +8,20 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/kwegofx/kwegofx/internal/platform/id"
 	"github.com/kwegofx/kwegofx/internal/platform/money"
 )
 
 var (
-	ErrInvalid     = errors.New("funding: request is not valid")
-	ErrNotEligible = errors.New("funding: not eligible")
-	ErrNotFound    = errors.New("funding: not found")
-	ErrConcurrent  = errors.New("funding: the record changed underneath us")
-	ErrExists      = errors.New("funding: a live account already exists")
+	ErrInvalid = errors.New("funding: request is not valid")
+	// ErrAddressUnsupported: the verified address has no postal code, or characters the provider
+	// does not take. Only a new verification changes it.
+	ErrAddressUnsupported = errors.New("funding: the verified address cannot be sent to the provider")
+	ErrNotEligible        = errors.New("funding: not eligible")
+	ErrNotFound           = errors.New("funding: not found")
+	ErrConcurrent         = errors.New("funding: the record changed underneath us")
+	ErrExists             = errors.New("funding: a live account already exists")
 )
 
 // Currencies this context can receive.
@@ -117,12 +119,15 @@ type Evidence struct {
 	Returned          bool
 }
 
+// refused are the statuses under which the money did not, or no longer, reach us. Judge and the
+// reconciliation read the same list.
+var refused = []string{"rejected", "declined", "failed", "cancelled", "canceled", "returned", "expired", "blocked"}
+
 // Judge returns the amount to credit and ReasonNone only for a final, clean, self-consistent
 // payin. Anything unrecognised is not final: it never credits.
 func Judge(e Evidence) (money.Money, string) {
 	none := money.Money{}
 	status, oper, comp := strings.ToLower(e.Status), strings.ToLower(e.OperStatus), strings.ToLower(e.ComplianceStatus)
-	refused := []string{"rejected", "declined", "failed", "cancelled", "canceled", "returned", "expired", "blocked"}
 	switch {
 	case e.TransactionType != "Payin":
 		return none, ReasonBadEvidence
@@ -180,11 +185,6 @@ func LocalAccount(iban string) (string, bool) {
 	return iban[8:], true
 }
 
-// SubUnit reports whether a number following this word names a part of a building.
-func SubUnit(word string) bool {
-	return slices.Contains([]string{"flat", "unit", "apartment", "apt", "suite", "block", "shop", "room", "office"}, word)
-}
-
 // DocumentType is the provider's name for a verified document.
 func DocumentType(s string) (string, bool) {
 	switch strings.NewReplacer("-", "_", " ", "_").Replace(strings.ToLower(strings.TrimSpace(s))) {
@@ -203,91 +203,54 @@ func DocumentType(s string) (string, bool) {
 // The characters the provider accepts. Anything else is refused here: sent, it would only come
 // back as a rejected order.
 var (
-	nameRe        = regexp.MustCompile(`^[A-Za-z .'-]+$`)
-	placeRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ./,()'#-]*$`)
-	houseNumberRe = regexp.MustCompile(`^[0-9]+[a-z]?$`) // matched against lower-cased words
+	nameRe  = regexp.MustCompile(`^[A-Za-z .'-]+$`)
+	placeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ./,()'#-]*$`)
 )
 
 // ValidName reports whether the provider accepts a part of a person's name.
 func ValidName(s string) bool { return nameRe.MatchString(s) }
 
+// Address is the customer's verified address, in parts.
+type Address struct {
+	Line1, Line2, City, State, PostalCode string
+	Country                               string // ISO 3166-1 alpha-2
+}
+
+// Street is the street line the provider takes: Line1, then Line2 if any.
+func (a Address) Street() string {
+	if strings.TrimSpace(a.Line2) == "" {
+		return strings.TrimSpace(a.Line1)
+	}
+	return strings.TrimSpace(a.Line1) + ", " + strings.TrimSpace(a.Line2)
+}
+
 // Details are the account-holder facts the provider needs beyond what KYC verified.
 type Details struct {
 	BirthPlace      string // optional
-	Street          string
-	City            string
-	PostCode        string
-	State           string // optional
-	Country         string // ISO 3166-1 alpha-2
 	DocumentCountry string // ISO 3166-1 alpha-2
 	DocumentExpiry  string // YYYY-MM-DD
 }
 
-// Validate checks shape, and that the address is the VERIFIED one: same country; the street a
-// whole run of the verified words with its house number; city and state each a whole run after
-// it, and the post code too, however it is spaced. The customer may structure their address but not rearrange or replace it.
-//
-// ponytail: KYC holds the address as one line, so an address verified without a city or post
-// code cannot be used. Capture the parts in KYC to lift that and to make this exact.
-func (d Details) Validate(verifiedAddress, verifiedCountry string, now time.Time) error {
-	for _, f := range []string{d.Street, d.City, d.PostCode} {
-		if len(f) > 120 || !placeRe.MatchString(f) {
-			return ErrInvalid
-		}
-	}
-	if len(d.BirthPlace) > 120 || len(d.State) > 120 || (d.State != "" && !placeRe.MatchString(d.State)) || (d.BirthPlace != "" && !placeRe.MatchString(d.BirthPlace)) || d.Country != verifiedCountry || !alpha2(d.Country) || !alpha2(d.DocumentCountry) {
+// Validate checks the details, and that the verified address is one the provider accepts: a
+// street, city and postal code in the characters it takes. The address is the verified one, as it
+// was verified; the customer does not retype it.
+func (d Details) Validate(a Address, now time.Time) error {
+	if len(d.BirthPlace) > 120 || (d.BirthPlace != "" && !placeRe.MatchString(d.BirthPlace)) || !alpha2(d.DocumentCountry) {
 		return ErrInvalid
 	}
 	// Required by the provider, and at least a month ahead.
 	if t, err := time.Parse("2006-01-02", d.DocumentExpiry); err != nil || t.Before(now.AddDate(0, 1, 0)) {
 		return ErrInvalid
 	}
-	known, street := words(verifiedAddress), words(d.Street)
-	at := run(known, street)
-	// A street is more than one word, and a number just before the match is its house number.
-	// A street that states its own number may follow a flat number.
-	if len(street) < 2 || at < 0 || (at > 0 && (SubUnit(known[at-1]) || (hasDigit(known[at-1]) && !houseNumberRe.MatchString(street[0])))) {
-		return ErrInvalid
+	for _, f := range []string{a.Street(), a.City, a.PostalCode} {
+		if len(f) > 120 || !placeRe.MatchString(f) {
+			return ErrAddressUnsupported
+		}
 	}
-	rest := known[at+len(street):]
-	if p := words(d.City); len(p) == 0 || run(rest, p) < 0 {
-		return ErrInvalid
-	}
-	if !spelled(rest, strings.Join(words(d.PostCode), "")) {
-		return ErrInvalid
-	}
-	if p := words(d.State); len(p) > 0 && run(rest, p) < 0 {
-		return ErrInvalid
+	if len(a.State) > 120 || (a.State != "" && !placeRe.MatchString(a.State)) || !alpha2(a.Country) {
+		return ErrAddressUnsupported
 	}
 	return nil
-}
-
-// spelled reports whether consecutive whole words of have join to want.
-func spelled(have []string, want string) bool {
-	for i := range have {
-		for joined, j := "", i; want != "" && j < len(have) && len(joined) < len(want); j++ {
-			if joined += have[j]; joined == want {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// run is where want first appears in have as consecutive words, or -1.
-func run(have, want []string) int {
-	for i := 0; len(want) > 0 && i+len(want) <= len(have); i++ {
-		if slices.Equal(have[i:i+len(want)], want) {
-			return i
-		}
-	}
-	return -1
-}
-
-func hasDigit(s string) bool { return strings.IndexFunc(s, unicode.IsDigit) >= 0 }
-
-func words(s string) []string {
-	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 }
 
 func alpha2(s string) bool {

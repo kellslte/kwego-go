@@ -39,8 +39,8 @@ func newWorld(t *testing.T) *world {
 	w.svc = app.NewService(app.Deps{Store: w.st, Provider: w.prov, Customers: customers{}, Eligibility: w.elig, Ledger: w.led,
 		Sealer: sealer{}, Clock: w.clk, IDs: id.V7{}, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		IBANKey: bytes.Repeat([]byte{1}, 32), Pilot: []id.ID{w.party}})
-	a, err := w.svc.RequestAccount(context.Background(), w.party, domain.Details{BirthPlace: "London", Street: "12 Analytical Row",
-		City: "London", PostCode: "N1 7AA", Country: "GB", DocumentCountry: "GB", DocumentExpiry: "2031-01-01"})
+	a, err := w.svc.RequestAccount(context.Background(), w.party, domain.Details{BirthPlace: "London",
+		DocumentCountry: "GB", DocumentExpiry: "2031-01-01"})
 	if err != nil || a.Status != domain.AccountActive {
 		t.Fatalf("%+v %v", a, err)
 	}

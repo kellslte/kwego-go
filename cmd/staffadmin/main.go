@@ -21,17 +21,24 @@ import (
 
 	"github.com/kwegofx/kwegofx/internal/bootstrap"
 	"github.com/kwegofx/kwegofx/internal/platform/clock"
+	"github.com/kwegofx/kwegofx/internal/platform/logging"
 	staffdomain "github.com/kwegofx/kwegofx/internal/staff/domain"
 )
 
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "staffadmin:", err)
+	// Logs go to stderr (and the daily file), keeping stdout for the one-time setup URI.
+	log, closeLog := logging.MustOpen("staffadmin", os.Stderr)
+	err := run(log)
+	if err != nil {
+		log.Error("staffadmin failed", "err", err)
+	}
+	_ = closeLog()
+	if err != nil {
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(log *slog.Logger) error {
 	email := flag.String("email", "", "work email address")
 	name := flag.String("name", "", "display name")
 	roles := flag.String("roles", "", "comma separated roles")
@@ -39,7 +46,7 @@ func run() error {
 	unlock := flag.String("unlock", "", "lift the lockout of this staff email (no other flags needed except -operator)")
 	flag.Parse()
 	if *unlock != "" {
-		return runUnlock(*unlock, *operator)
+		return runUnlock(log, *unlock, *operator)
 	}
 	password := os.Getenv("KWEGO_STAFF_PASSWORD")
 	if *email == "" || *name == "" || *roles == "" || *operator == "" || password == "" {
@@ -59,7 +66,7 @@ func run() error {
 		return errors.New("cannot create the database pool")
 	}
 	defer pool.Close()
-	core, err := bootstrap.BuildCore(ctx, pool, cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)), clock.System{}, bootstrap.CoreProviders{})
+	core, err := bootstrap.BuildCore(ctx, pool, cfg, log, clock.System{}, bootstrap.CoreProviders{})
 	if err != nil {
 		return err
 	}
@@ -71,7 +78,7 @@ func run() error {
 	return nil
 }
 
-func runUnlock(email, operator string) error {
+func runUnlock(log *slog.Logger, email, operator string) error {
 	if operator == "" {
 		return errors.New("-operator is required")
 	}
@@ -85,7 +92,7 @@ func runUnlock(email, operator string) error {
 		return errors.New("cannot create the database pool")
 	}
 	defer pool.Close()
-	core, err := bootstrap.BuildCore(ctx, pool, cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)), clock.System{}, bootstrap.CoreProviders{})
+	core, err := bootstrap.BuildCore(ctx, pool, cfg, log, clock.System{}, bootstrap.CoreProviders{})
 	if err != nil {
 		return err
 	}
