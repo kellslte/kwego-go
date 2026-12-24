@@ -269,11 +269,10 @@ func (s *Service) VerifyPhone(ctx context.Context, party id.ID, code string) err
 	// leaves the number unverified: ask for a new code.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	// Every answer that is not a proof is a failure, including a repeat of a proof whose reply was
+	// lost: the code is spent, and a repeat that said "verified" would be a guess that always wins
+	// on an already-verified number. After a lost reply the customer asks for a new code.
 	if err := s.attempt(ctx, party, domain.PurposePhone, ch.Target, code); err != nil {
-		// A retry after a success whose answer was lost: the number is already the verified one.
-		if p, perr := s.d.Store.GetParty(ctx, party); perr == nil && p.Phone == ch.Target && p.PhoneVerified() {
-			return nil
-		}
 		return err
 	}
 	// The number the code went to becomes the account's, verified.
