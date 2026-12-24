@@ -272,3 +272,28 @@ func TestAnUnusableDefaultDirFallsBackToConsoleButANamedOneFails(t *testing.T) {
 		t.Fatal("a named directory was treated as optional")
 	}
 }
+
+func TestSecretsAndPersonalDataAreRedactedInEveryFormat(t *testing.T) {
+	for _, json := range []bool{false, true} {
+		var out bytes.Buffer
+		log, _, err := Open(Options{App: "api", JSON: json}, &out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		log.With("access_token", "tok-123").Info("signed in",
+			"party", "p-1", "Password", "hunter2", "account_number", "0123456789",
+			slog.Group("kyc", "nin", "12345678901", "tier", 1),
+			slog.Group("address", "line1", "1 Marina"), "code", "verification_failed")
+		got := out.String()
+		for _, leak := range []string{"tok-123", "hunter2", "0123456789", "12345678901", "1 Marina"} {
+			if strings.Contains(got, leak) {
+				t.Errorf("json=%v: %q leaked: %s", json, leak, got)
+			}
+		}
+		for _, keep := range []string{"p-1", "verification_failed", Redacted} {
+			if !strings.Contains(got, keep) {
+				t.Errorf("json=%v: %q missing: %s", json, keep, got)
+			}
+		}
+	}
+}
