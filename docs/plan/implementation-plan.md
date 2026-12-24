@@ -17,7 +17,7 @@ The 9 December plan's phases 0 to 4 (groundwork, kernel, ledger, identity and po
 | Area | What exists | Evidence |
 |---|---|---|
 | Kernel | `platform/{money, clock, id, crypto, problem, httpx, logging, metrics, outbox, jobs, ratelimit, pgtest}`; graceful shutdown; structured daily logs | ADR 0001, 0003 |
-| Ledger | Double-entry, append-only, deferred balance check, balance floor, journal idempotency with request hash; `VerifyBalances` query | ADR 0001; migrations 0002–0003 |
+| Ledger | Double-entry, append-only, deferred balance check, balance floor, journal idempotency with request hash; `VerifyBalances` and its `ledger_verify` worker job | ADR 0001; migrations 0002–0003 |
 | Payout | State machine with `reserving`, fenced claims, uncertain as a state, lookups with backoff, suspense parking, four-eyes resolutions, `payout_audit`; `httpprovider` kit, fake provider, contract suite, sandbox binary | ADR 0004, 0005; migrations 0004–0007 |
 | Identity | Parties, Argon2id, sessions with refresh rotation and reuse detection, email/phone challenges, outbox relay for email and SMS | ADR 0006, 0008, 0010; migrations 0008–0009 |
 | Staff, approval, controls, eligibility | Staff with second factor; four-eyes requests; typed audited controls; one policy chain with a test that every action has a rule | ADR 0007; migrations 0010–0012, 0014 |
@@ -41,10 +41,28 @@ On the structured-address branch before it merged: 478 tests passed with Postgre
 - Webhook inbox in use, central idempotency, migration checksums, shared rate limits, OpenTelemetry, staff API and back office.
 - `cmd/legacyimport`, `cmd/parity`, and the Laravel fences.
 
-### 1.4 Known issues carried into the plan
+### 1.4 Open issues
 
 | Issue | Where | Planned in |
 |---|---|---|
+| ADRs 0001, 0004, 0011 and 0012 are `proposed` | `docs/adr/` | M0 (owner decision) |
+| `main` is behind `develop` and still pins Go 1.27.4, so its CI is red | branch `main` | needs the owner's approval to merge |
+| Notifier delivery is at least once: a vendor that accepts a message and then loses the record can get a second send | `identity/adapters/notify` | accepted and documented; revisit with the notification context (M2) |
+| Redaction is a backstop: call sites must still log ids and codes | `platform/logging` | ongoing review |
+| Migration checksums, shared rate limits, `jsonstrict`, OpenTelemetry, provider packages not started | `cmd/migrate`, `platform/*`, `internal/providers` | M1 |
+
+### 1.5 Fixed on `fix/plan-known-issues` (2026-12-24)
+
+- Customer routes are under `/v1` in the handlers, the OpenAPI server and the `Location` header; ADR 0010 notes the change.
+- `httpx.ReadJSON` returns 413 for oversized trailing data (tested).
+- Redacting layer in both log formats, with a test for keys and whole groups.
+- `ledger_verify` job: runs `VerifyBalances` each audit interval, sets `ledger_balance_discrepancies`, fails on any difference, never clears the alert on an error (tested). Runbook in `docs/operations.md`.
+- Notifier retries recording a delivered message within its lease, and a test covers a blip; the remaining at-least-once window is documented.
+- Payout and compliance `app` services split into one file per use case; the split was checked to keep every line in order.
+- Migration `0020` drops the unused `platform.idempotency_keys` and `platform.webhook_inbox` tables.
+- `AGENTS.md` now states the public remote and the branch flow, instead of "no remote".
+
+---|---|---|
 | Built API routes are not under `/v1` | `api/openapi.yaml`, handlers | M1 |
 | No redaction layer in the logger; safety depends on call sites | `platform/logging` | M1 |
 | `httpx.ReadJSON` answers 400 instead of 413 for an oversized body that starts with valid JSON | `platform/httpx` | M1 |
@@ -108,25 +126,25 @@ M1 and M0 run in parallel: M1 needs no decision. Inside M2, beneficiary and pric
 
 **2. Platform**
 - [ ] `platform/binding`: versioned canonical encoding of named fields, hashed with a stated algorithm (P4); CI grep for `sha256.Sum256` outside `binding` and `crypto`.
-- [ ] `platform/inbox`: verify → store in `platform.webhook_inbox` → dispatch; move the payout and funding webhooks onto it; redact personal data before storage.
-- [ ] `platform/idempotency` on `platform.idempotency_keys`; migrate the per-context key handling (compliance first) without changing replay behaviour.
+- [ ] `platform/inbox`: verify → store → dispatch, with its own table created with its first consumer (the unused `platform.webhook_inbox` was dropped in migration 0020). Redact personal data before storage.
+- [x] Idempotency: keys stay on the records they create; the unused `platform.idempotency_keys` was dropped in migration 0020. A shared helper is added only when a third context needs it.
 - [ ] `cmd/migrate`: store a SHA-256 per applied file; refuse to run if an applied file changed. Test it.
 - [ ] `platform/ratelimit`: counters in PostgreSQL so several API instances share limits (ADR 0010); keep the fixed-window semantics and `Retry-After`.
-- [ ] `platform/logging`: a redacting handler for known sensitive attribute keys (tokens, codes, account numbers, national ids, addresses), with a test.
-- [ ] `httpx.ReadJSON`: answer 413 for a body over the limit even when it starts with valid JSON.
+- [x] `platform/logging`: a redacting layer for sensitive keys (tokens, passwords, account numbers, national ids, contact details), tested in both formats.
+- [x] `httpx.ReadJSON`: answers 413 for a body over the limit even when it starts with valid JSON.
 - [ ] OpenTelemetry traces across api → outbox → worker → provider; accept and propagate `traceparent`.
 
 **3. Ledger and operations**
-- [ ] A `ledger_verify` job that runs `VerifyBalances` and a metric and alert for any difference; runbook in `docs/operations.md`.
+- [x] A `ledger_verify` job that runs `VerifyBalances` and a metric and alert for any difference; runbook in `docs/operations.md`.
 
 **4. Structure**
-- [ ] Split `payout/app/service.go` into one file per use case (P5).
-- [ ] Split `compliance/app/service.go` likewise.
+- [x] Split `payout/app/service.go` into one file per use case (P5).
+- [x] Split `compliance/app/service.go` likewise.
 - [ ] Arch test P3: only `<ctx>/adapters/postgres` names `<ctx>.` tables.
 - [ ] `migration` and `legacy` schemas (empty tables for cohorts, wallet ownership, legacy ids, quarantine).
 
 **5. API**
-- [ ] Move the built routes under `/v1` in handlers and `api/openapi.yaml`; no unversioned aliases.
+- [x] Move the built routes under `/v1` in handlers and `api/openapi.yaml`; no unversioned aliases.
 - [ ] Spectral lint of `api/openapi.yaml`; `kin-openapi` contract tests that fail when a handler drifts from the contract.
 
 **6. CI**
@@ -171,7 +189,7 @@ M1 and M0 run in parallel: M1 needs no decision. Inside M2, beneficiary and pric
 
 **6. Notification** (platform spec §9.11)
 - [ ] Move the relay out of `identity/adapters/notify`; templates for money events; push adapter once the provider is chosen.
-- [ ] Fix or document the duplicate-send window after a vendor accepts a message.
+- [x] Duplicate-send window: recording a delivery is retried within the lease; the remaining at-least-once window is documented in `identity/adapters/notify`.
 
 **7. Controls**
 - [ ] `controls.corridors` with the R13 rules; per-corridor and per-tier limits in eligibility.
