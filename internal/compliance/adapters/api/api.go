@@ -67,14 +67,15 @@ type caseView struct {
 	DecidedAt   *time.Time `json:"decided_at,omitempty"`
 }
 
-// view leaves the reason out: it can name a screening match.
+// view leaves the reason out: it can name a screening match. Times are cut to microseconds, the
+// precision the store keeps, so the answer to a submission and its replay read the same.
 func view(c domain.Case) caseView {
-	v := caseView{ID: c.ID.String(), TargetTier: int(c.Target), Status: string(c.Status), SubmittedAt: c.SubmittedAt.UTC()}
+	v := caseView{ID: c.ID.String(), TargetTier: int(c.Target), Status: string(c.Status), SubmittedAt: c.SubmittedAt.UTC().Truncate(time.Microsecond)}
 	if c.Status == domain.Submitted {
 		v.ActionURL = c.ActionURL
 	}
 	if c.DecidedAt != nil {
-		t := c.DecidedAt.UTC()
+		t := c.DecidedAt.UTC().Truncate(time.Microsecond)
 		v.DecidedAt = &t
 	}
 	return v
