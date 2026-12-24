@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	ledgerpg "github.com/kwegofx/kwegofx/internal/ledger/adapters/postgres"
+	ledgerschedule "github.com/kwegofx/kwegofx/internal/ledger/adapters/schedule"
 	ledgerapp "github.com/kwegofx/kwegofx/internal/ledger/app"
 	"github.com/kwegofx/kwegofx/internal/payout/adapters/ledger"
 	"github.com/kwegofx/kwegofx/internal/payout/adapters/postgres"
@@ -38,6 +39,8 @@ type Payout struct {
 	Webhooks *webhook.Handler
 
 	ledger     *ledger.Adapter
+	ledgerSvc  *ledgerapp.Service
+	log        *slog.Logger
 	currencies []money.Currency
 	providers  []string
 }
@@ -114,7 +117,8 @@ func BuildPayout(pool *pgxpool.Pool, cfg Config, ports Ports, log *slog.Logger, 
 	if len(missing) > 0 {
 		log.Warn("payout ports not wired: new payouts and submissions fail closed; existing payouts still heal", "ports", missing)
 	}
-	led := ledger.New(ledgerapp.NewService(ledgerpg.NewStore(pool), id.V7{}))
+	lsvc := ledgerapp.NewService(ledgerpg.NewStore(pool), id.V7{})
+	led := ledger.New(lsvc)
 	svc := app.NewService(app.Deps{
 		Repo:        postgres.NewRepository(pool),
 		Ledger:      led,
@@ -126,14 +130,16 @@ func BuildPayout(pool *pgxpool.Pool, cfg Config, ports Ports, log *slog.Logger, 
 	return &Payout{
 		Service:  svc,
 		Webhooks: &webhook.Handler{Endpoints: endpoints, Svc: svc, Log: log},
-		ledger:   led, currencies: cfg.Currencies, providers: names,
+		ledger:   led, ledgerSvc: lsvc, log: log, currencies: cfg.Currencies, providers: names,
 	}, nil
 }
 
-// Jobs are the payout context's periodic jobs for the worker.
+// Jobs are the payout context's periodic jobs for the worker, plus the ledger's own balance
+// check (the payout context is what every worker builds, so the ledger job rides with it).
 func (p *Payout) Jobs(cfg Config, m *metrics.Registry, clk clock.Clock) []jobs.Job {
 	return []jobs.Job{
 		schedule.Sweep(p.Service, m, cfg.SweepEvery),
 		schedule.Audit(p.Service, m, clk, cfg.AuditEvery, cfg.AuditWindow),
+		ledgerschedule.Verify(p.ledgerSvc, m, p.log, cfg.AuditEvery),
 	}
 }

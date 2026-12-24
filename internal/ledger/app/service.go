@@ -37,6 +37,9 @@ type Store interface {
 	FindAccount(ctx context.Context, party *id.ID, kind domain.AccountKind, currency string, label string) (id.ID, error)
 	JournalExists(ctx context.Context, idempotencyKey string) (bool, error)
 	JournalLegs(ctx context.Context, idempotencyKey string) ([]domain.Leg, bool, error)
+	// VerifyBalances recomputes every balance from its entries and returns the accounts whose
+	// materialised balance disagrees.
+	VerifyBalances(ctx context.Context) ([]id.ID, error)
 }
 
 // Types other contexts need to talk to the ledger. They are aliases so that
@@ -119,3 +122,9 @@ func (e NotActiveError) Error() string {
 	return ErrAccountNotActive.Error() + ": " + e.Account.String()
 }
 func (e NotActiveError) Is(target error) bool { return target == ErrAccountNotActive }
+
+// VerifyBalances returns the accounts whose materialised balance differs from the sum of their
+// entries. Any result is an incident: the balance table is a cache the ledger must be able to prove.
+func (s *Service) VerifyBalances(ctx context.Context) ([]id.ID, error) {
+	return s.store.VerifyBalances(ctx)
+}

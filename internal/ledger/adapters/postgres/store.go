@@ -282,7 +282,9 @@ func (s *Store) Balance(ctx context.Context, account id.ID) (money.Money, error)
 
 // VerifyBalances recomputes every balance from its entries and returns the
 // accounts that disagree. A non-empty result is an incident: page someone.
-// It is run by tests now and by a nightly job once the worker exists.
+// The worker runs it as the ledger_verify job.
+// ponytail: one scan of every entry; fine at today's volume. Make it incremental (per account
+// since a checkpoint) once ledger.entries is large enough for the scan to matter.
 func (s *Store) VerifyBalances(ctx context.Context) ([]id.ID, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT b.account_id FROM ledger.balances b

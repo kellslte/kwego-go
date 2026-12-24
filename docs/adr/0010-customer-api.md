@@ -23,3 +23,5 @@ The customer endpoints are thin HTTP adapters over the existing use cases: `inte
 - Duplicate JSON keys are not detected (RFC 7493 forbids them; the standard decoder keeps the last).
 - Rate-limit counters are per process, and a full counter table refuses new callers (see `internal/platform/ratelimit`). Moving them to a shared store with eviction is the fix before running several instances or facing a large IPv6 address spread.
 - `POST /funding/accounts` changed its malformed-body code from `bad_request` to `malformed_request` and now refuses trailing data; it had no clients outside tests.
+
+**Update 2026-12-24:** every customer path is now under `/v1` (for example `POST /v1/kyc`, `GET /v1/funding/accounts`), as ADR 0003 and the platform spec require; the paths above are relative to it. There are no unversioned aliases. Webhooks, `/healthz`, `/readyz` and `/metrics` are not part of the customer API and stay where they were.

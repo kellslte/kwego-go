@@ -19,7 +19,7 @@ func TestOnlyABadSessionIsUnauthenticated(t *testing.T) {
 			Authenticate: func(context.Context, string) (id.ID, error) { return id.ID{}, err }}
 		mux := http.NewServeMux()
 		h.Register(mux)
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/funding/accounts", nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/funding/accounts", nil)
 		r.Header.Set("Authorization", "Bearer t")
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, r)

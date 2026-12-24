@@ -97,7 +97,7 @@ func Open(o Options, console io.Writer) (*slog.Logger, func() error, error) {
 	}
 	var hs []slog.Handler
 	if o.JSON {
-		hs = append(hs, slog.NewJSONHandler(console, &slog.HandlerOptions{Level: o.Level}))
+		hs = append(hs, slog.NewJSONHandler(console, &slog.HandlerOptions{Level: o.Level, ReplaceAttr: redactJSON}))
 	} else {
 		hs = append(hs, newHandler(&sink{w: console, level: o.Level, now: o.Now, format: nest(o.App, os.Getpid(), o.Color)}))
 	}

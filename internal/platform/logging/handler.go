@@ -82,6 +82,9 @@ func flatten(out []kv, prefix string, a slog.Attr) []kv {
 	if a.Equal(slog.Attr{}) {
 		return out
 	}
+	if a.Key != "" && sensitive(a.Key) { // a whole group under a sensitive name goes too
+		return append(out, kv{key: prefix + a.Key, val: slog.StringValue(Redacted)})
+	}
 	if a.Value.Kind() == slog.KindGroup {
 		p := prefix
 		if a.Key != "" {

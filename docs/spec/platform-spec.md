@@ -132,7 +132,7 @@ domain (entities, value objects, state machines)  ──▶  standard library + 
 | P2 | Every provider response is decoded once, by one function per endpoint, into a typed result or a refusal; unknown or contradictory means hold (W14) | `decode_test.go` + `testdata/` per provider; arch test | M1 |
 | P3 | One aggregate, one owning table, one writer; no JSON copy of a column (W15) | arch test: only `<ctx>/adapters/postgres` names `<ctx>` tables | M1 |
 | P4 | "Bound to exactly these facts" uses the platform `binding` primitive (W16) | CI grep: no `sha256.Sum256` outside `platform/binding` and `platform/crypto` | M1 |
-| P5 | One use case per file; an `app` file over ~300 lines needs a reason | `make check` size report; review | M1 (split payout and compliance services) |
+| P5 | One use case per file; an `app` file over ~300 lines needs a reason | `make check` size report; review | Done 2026-12-24 for payout and compliance services; the size report is still to add (M1) |
 | P6 | API fields have one name; a breaking change is a new version (W18) | OpenAPI lint and contract tests | M1 |
 | P7 | A provider route executes only with an active provider agreement (W19) | eligibility "provider ready" check reads `pricing.provider_agreements` | M2 |
 | P8 | Each provider package carries `DOSSIER.md` and fixtures; provider behaviour is described nowhere else (W20) | review checklist | M1 |
@@ -147,7 +147,7 @@ cmd/            api, worker, migrate†(checksums), staffadmin, provision, sandb
 internal/
   platform/     money, clock, id, crypto, problem, httpx, logging, metrics, outbox, jobs,
                 ratelimit†(PostgreSQL counters), pgtest,
-                binding✚, jsonstrict✚, inbox✚, idempotency✚ (centralise the request-key handling)
+                binding✚, jsonstrict✚, inbox✚ (its own table, designed with its first consumer), idempotency✚ (a request-key check; keys stay on the records they create)
   providers/✚   clearjunction†, didit†, dojah†, twilio† (moved out of contexts), nuvion✚, flutterwave✚, flinks✚
                 each: client.go, wire.go, decode.go, webhook.go, testdata/, DOSSIER.md
   ledger/       core
@@ -259,7 +259,7 @@ Built: [`internal/ledger`](../../internal/ledger), migrations `0002`, `0003`. AD
 - **Balances** are materialised, written only by the posting routine, and protected by `CHECK (balance >= min_balance)`. Minimum is zero for wallets; below zero only for named internal accounts.
 - **Posting** (`ledger/app.PostJournal`) is the only code that changes a balance: one transaction; lock all touched balance rows in account-id order; insert journal and entries; update balances; deferred balance check; outbox events; commit.
 - **Reading:** `Balance(account)` reads the materialised balance. Statements are a read model over entries (§9.10); no balance snapshot is stored on a transaction.
-- **Gap (M1):** a scheduled job recomputes every balance from its entries and alerts on any difference (v1 §6.3). The query exists (`ledger/adapters/postgres.Store.VerifyBalances`, tested) but no job runs it and no alert watches it.
+- **Check:** the `ledger_verify` worker job recomputes every balance from its entries on each `KWEGO_AUDIT_EVERY` pass and sets `ledger_balance_discrepancies`; any difference fails the job and pages (v1 §6.3; `ledger/adapters/schedule`, runbook in `docs/operations.md`).
 
 **Journals per business event**
 
@@ -311,7 +311,7 @@ One use case per file, named for what the business does (`RequestPayout`, `Credi
 ### 8.2 Idempotency
 
 - Every state-changing HTTP request needs an `Idempotency-Key` (printable ASCII, at most 255 characters); the router refuses the request without one (`httpx.RequireIdempotencyKey`).
-- The key is scoped to the principal. A repeat returns the first result; the same key with a different body is 422. Today each context stores its own keys (for example `compliance` from migration `0019`); `platform/idempotency` centralises this in M1 on the existing `platform.idempotency_keys` table.
+- The key is scoped to the principal. A repeat returns the first result; the same key with a different body is 422. Each context stores the key on the record it creates (for example `compliance.cases` from migration `0019`, and ledger journal keys). The unused `platform.idempotency_keys` table was dropped in migration `0020`; a shared helper in M1 is only worth adding if a third context needs the same check.
 - **Provider-facing identities come from server state, never the client:** claim keys and references are derived from the aggregate id and stable across retries. Every reference Go sends to a provider starts `KG-` (ADR 0011).
 - The ledger's journal key is a second line of defence against double posting.
 
@@ -336,11 +336,11 @@ Providers that do not honour an idempotency key on create (Nuvion counterparties
 
 - Integration events are written to `platform.outbox` in the same transaction as the state change, delivered at least once by the worker; consumers are idempotent. No broker.
 - `platform/jobs` runs scheduled jobs with no overlap per job, a timeout per run, panics turned into failures, and a `job_last_success_timestamp_seconds` metric.
-- Jobs today: `payout_sweep`, `payout_audit`, `funding_sweep`, `funding_audit`, `funding_reconcile`, `approval_sweep`, `kyc_sweep`, and the notification relay.
+- Jobs today: `payout_sweep`, `payout_audit`, `ledger_verify`, `funding_sweep`, `funding_audit`, `funding_reconcile`, `approval_sweep`, `kyc_sweep`, and the notification relay.
 
 ### 8.6 Webhooks: the inbox (M1)
 
-`POST /webhooks/<provider>` verifies the signature on the raw bytes, writes the event to `platform.webhook_inbox` (unique on provider and event id; the table exists, unused), and returns quickly. A worker maps each row to a use case. A webhook is a hint, not evidence: a money decision re-reads the provider (ADR 0009). Payloads are redacted of personal data before they are stored. During migration the inbox also routes events by owner (§17.4). Today the payout and funding webhooks verify and act directly; they move onto the inbox in M1.
+`POST /webhooks/<provider>` verifies the signature on the raw bytes, writes the event to an inbox table (unique on provider and event id), and returns quickly. A worker maps each row to a use case. The unused `platform.webhook_inbox` was dropped in migration `0020`; the inbox is created with its first consumer, not before. A webhook is a hint, not evidence: a money decision re-reads the provider (ADR 0009). Payloads are redacted of personal data before they are stored. During migration the inbox also routes events by owner (§17.4). Today the payout and funding webhooks verify and act directly; they move onto the inbox in M1.
 
 ---
 
@@ -436,7 +436,7 @@ A read model, never a source of truth. Customer history and statements over ledg
 
 ### 9.11 Notification (M2)
 
-Moves the outbox relay out of `identity/adapters/notify` into its own context and adds push. Consumes outbox events (`PayoutSettled`, `PayinCredited`, …) and sends email, SMS or push from catalogued templates. Never includes provider text, full account numbers or national ids. **Known gap to fix in the move:** if a vendor accepts a message and recording it as done fails, the message is sent again after the lease ends; make the record-after-send idempotent per message id where the vendor allows, or accept and document at-least-once delivery.
+Moves the outbox relay out of `identity/adapters/notify` into its own context and adds push. Consumes outbox events (`PayoutSettled`, `PayinCredited`, …) and sends email, SMS or push from catalogued templates. Never includes provider text, full account numbers or national ids. **Delivery is at least once:** recording a delivered message is retried within the lease (`identity/adapters/notify`). If it still fails, the message is sent again when the lease ends; the vendor takes no idempotency key, so that window is accepted and documented in the package.
 
 ### 9.12 Migration (M1 schemas, M6 import)
 
@@ -527,7 +527,7 @@ Contract: [`api/openapi.yaml`](../../api/openapi.yaml).
 | `POST /v1/transfers` | M2 |
 | `POST /v1/session/route` | M5 |
 
-**Versioning gap:** the built routes are not under `/v1`, although v1 §12.1 and ADR 0003 call for a versioned path. Move them under `/v1` (keeping no unversioned aliases) before any client depends on them, in M1. The mobile client is generated from `api/openapi.yaml`.
+**Versioning:** every customer route is under `/v1` (done 2026-12-24, with no unversioned aliases), as v1 §12.1 and ADR 0003 require. Webhooks, health and metrics are outside the customer API. The mobile client is generated from `api/openapi.yaml`.
 
 ### 12.3 Webhooks
 
@@ -557,7 +557,7 @@ A staff-only API on the same server (`api/staff.yaml`), for approvals, payout re
 - Authentication: Argon2id; short-lived access tokens; refresh rotation with reuse detection; constant-time comparisons; per-source and per-identity rate limits. Rate limits move to PostgreSQL in M1 so several API instances share them (today they are per process, ADR 0010).
 - `httpx.ClientSource` trusts `X-Forwarded-For` only from configured proxies.
 - Webhooks are verified on raw bytes with timestamp tolerance, before parsing.
-- **Logging** is structured `log/slog`; logs carry ids, codes and outcomes, never bodies, secrets or personal data. Control characters are escaped. **Gap:** there is no redaction layer, so this depends on call sites; add a redacting handler for known sensitive attribute keys in M1.
+- **Logging** is structured `log/slog`; logs carry ids, codes and outcomes, never bodies, secrets or personal data. Control characters are escaped. A redacting layer replaces the values of sensitive keys (passwords, tokens, account numbers, national ids, contact details and similar) with `[redacted]` in both log formats (`platform/logging/redact.go`). It is a backstop: call sites still log ids and codes, not personal data.
 - `govulncheck`, `gosec` (in `golangci-lint`) and, from M1, `gitleaks` run in CI. The repository is public: nothing confidential, no provider payload with personal data, no credentials are committed (AGENTS.md).
 
 ---
@@ -670,8 +670,8 @@ All need the owner. The plan marks which phase each blocks.
 | `nuvion_fee_versions`, `Nuvion*ContractRegistry` | `pricing.fee_schedules`, `pricing.provider_agreements` |
 | `nuvion_entities`, `nuvion_accounts`, `nuvion_account_details` | funding bindings over `providers/nuvion` |
 | `user_virtual_accounts`, `clear_junction_iban_allocation_intents` | `funding.accounts` |
-| `webhook_events` | `platform.webhook_inbox` |
-| `idempotency_records` | `platform.idempotency_keys` |
+| `webhook_events` | webhook inbox, designed with its first consumer (M1) |
+| `idempotency_records` | idempotency key on the created record (`compliance.cases`, ledger journals) |
 | `basic_settings`, `module_settings`, Nuvion settings rows | `controls` |
 | `payment_gateways.credentials` | secret manager (never the database) |
 | `*_kyc_data` | `compliance.cases` (verdict, tier, reference; sealed details) |

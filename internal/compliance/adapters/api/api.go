@@ -33,8 +33,8 @@ type Handler struct {
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /kyc", h.authed(h.status))
-	mux.HandleFunc("POST /kyc", h.authed(h.submit))
+	mux.HandleFunc("GET /v1/kyc", h.authed(h.status))
+	mux.HandleFunc("POST /v1/kyc", h.authed(h.submit))
 }
 
 func (h *Handler) authed(next func(http.ResponseWriter, *http.Request, id.ID)) http.HandlerFunc {
@@ -131,7 +131,7 @@ func (h *Handler) submit(w http.ResponseWriter, r *http.Request, party id.ID) {
 		DocumentNumber: in.DocumentNumber, Address: in.Address, NationalID: in.NationalID})
 	switch {
 	case err == nil:
-		w.Header().Set("Location", "/kyc")
+		w.Header().Set("Location", "/v1/kyc")
 		httpx.WriteJSON(w, http.StatusAccepted, view(c))
 	case errors.As(err, new(app.RateLimit)):
 		var limited app.RateLimit
