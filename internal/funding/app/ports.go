@@ -77,6 +77,7 @@ type IBANRequest struct {
 	BirthDate      string
 	DocumentType   string
 	DocumentNumber string
+	Address        domain.Address
 	Details        domain.Details
 }
 
@@ -112,7 +113,7 @@ type Customer struct {
 	DateOfBirth    string
 	DocumentType   string
 	DocumentNumber string
-	Address        string
+	Address        domain.Address
 	Country        string
 	Email          string
 	Phone          string

@@ -225,6 +225,7 @@ func (s *Service) SubmitOnce(ctx context.Context, party id.ID, key string, targe
 	if c, found, err := replay(); found || err != nil {
 		return c, err
 	}
+	sub.Address = sub.Address.Trimmed()
 	now := s.clk.Now()
 	if err := sub.Validate(target, now); err != nil {
 		return domain.Case{}, err
@@ -423,7 +424,8 @@ func (s *Service) LatestCase(ctx context.Context, party id.ID) (domain.Case, err
 // Identity is what verification established about a party, for a use that has to pass it to a
 // provider. It is personal data: never log it.
 type Identity struct {
-	FullName, DateOfBirth, Country, DocumentType, DocumentNumber, Address string
+	FullName, DateOfBirth, Country, DocumentType, DocumentNumber string
+	Address                                                      domain.Address
 }
 
 // VerifiedIdentity opens the details of the party's best approved case, and records why before

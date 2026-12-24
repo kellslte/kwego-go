@@ -207,7 +207,8 @@ func (r ibanResponse) result(clientOrder string) (app.IBANResult, error) {
 
 func (c *Client) CreateIBAN(ctx context.Context, r app.IBANRequest) (app.IBANResult, error) {
 	d := r.Details
-	address := map[string]string{"country": d.Country, "zip": d.PostCode, "city": d.City, "street": d.Street}
+	a := r.Address
+	address := map[string]string{"country": a.Country, "zip": a.PostalCode, "city": a.City, "street": a.Street()}
 	document := map[string]string{"type": r.DocumentType, "number": r.DocumentNumber,
 		"issuedCountryCode": d.DocumentCountry, "expirationDate": d.DocumentExpiry}
 	person := map[string]any{
@@ -219,8 +220,8 @@ func (c *Client) CreateIBAN(ctx context.Context, r app.IBANRequest) (app.IBANRes
 			person[field] = v
 		}
 	}
-	if d.State != "" {
-		address["state"] = d.State
+	if a.State != "" {
+		address["state"] = a.State
 	}
 	order := map[string]any{
 		"clientOrder": r.ClientOrder, "postbackUrl": c.cfg.PostbackURL, "ibansGroup": "DEFAULT",

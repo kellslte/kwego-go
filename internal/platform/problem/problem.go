@@ -59,6 +59,7 @@ var (
 	AccountNotActive   = New("account_not_active", http.StatusForbidden, "This account cannot do that yet or any more")
 	CaseOpen           = New("verification_in_progress", http.StatusConflict, "A verification is already in progress")
 	NotUpgrade         = New("tier_not_higher", http.StatusConflict, "That verification level is not above the current one")
+	AddressUnsupported = New("address_unsupported", http.StatusUnprocessableEntity, "The verified address cannot be used for this account")
 	TooLarge           = New("payload_too_large", http.StatusRequestEntityTooLarge, "The request body is too large")
 	Unavailable        = New("unavailable", http.StatusServiceUnavailable, "Try again shortly")
 	Internal           = New("internal_error", http.StatusInternalServerError, "Something went wrong on our side")

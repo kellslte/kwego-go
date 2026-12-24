@@ -350,7 +350,7 @@ type customers struct{}
 
 func (customers) Customer(context.Context, id.ID) (app.Customer, error) {
 	return app.Customer{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", DocumentType: "passport", DocumentNumber: "X1",
-		Address: "12 Analytical Row, London N1 7AA", Country: "GB", Email: "ada@example.com", Phone: "+447700900123"}, nil
+		Address: domain.Address{Line1: "12 Analytical Row", City: "London", PostalCode: "N1 7AA", Country: "GB"}, Country: "GB", Email: "ada@example.com", Phone: "+447700900123"}, nil
 }
 
 type eligibility struct{ refuse bool }

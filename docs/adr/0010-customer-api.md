@@ -16,6 +16,7 @@ The customer endpoints are thin HTTP adapters over the existing use cases: `inte
 
 ## Not done
 
+- **Re-verifying an address at the same tier.** A Tier 2 customer whose verified address a provider cannot take (no postal code, letters outside its set) has no way to submit a corrected one: `POST /kyc` only moves up a tier.
 - **Anyone who knows an address can keep its owner out of verification or password reset for a while**: five wrong guesses leave every new code dead until the spent one expires (ten minutes), and the per-address verify limit (20 an hour) can be spent too. Accepted: the alternative lets guessing scale with the number of API processes, which risks takeover. A CAPTCHA on code requests, or limits kept in the database per address and caller, is the fix.
 - **Changing a verified phone number needs no step-up.** Anyone holding a session can prove a number they control and replace the verified one. Before anything relies on the phone for security (an SMS step-up on payouts), require the password, or a code to the old number, for the change.
 - Session list and revoking other sessions; changing the email address or password while signed in.

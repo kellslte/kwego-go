@@ -95,11 +95,6 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, party id.ID) {
 	}
 	var in struct {
 		BirthPlace      string `json:"birth_place"`
-		Street          string `json:"street"`
-		City            string `json:"city"`
-		PostCode        string `json:"post_code"`
-		State           string `json:"state"`
-		Country         string `json:"country"`
 		DocumentCountry string `json:"document_country"`
 		DocumentExpiry  string `json:"document_expiry"`
 	}
@@ -107,8 +102,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, party id.ID) {
 		return
 	}
 	a, err := h.Funding.RequestAccount(r.Context(), party, domain.Details{
-		BirthPlace: in.BirthPlace, Street: in.Street, City: in.City, PostCode: in.PostCode, State: in.State,
-		Country: in.Country, DocumentCountry: in.DocumentCountry, DocumentExpiry: in.DocumentExpiry,
+		BirthPlace: in.BirthPlace, DocumentCountry: in.DocumentCountry, DocumentExpiry: in.DocumentExpiry,
 	})
 	if err != nil {
 		h.fail(w, err)
@@ -137,6 +131,8 @@ func (h *Handler) fail(w http.ResponseWriter, err error) {
 		problem.Write(w, problem.NotEligible)
 	case errors.Is(err, domain.ErrInvalid):
 		problem.Write(w, problem.Validation)
+	case errors.Is(err, domain.ErrAddressUnsupported):
+		problem.Write(w, problem.AddressUnsupported)
 	case errors.Is(err, domain.ErrConcurrent):
 		problem.Write(w, problem.Conflict)
 	default:

@@ -296,7 +296,10 @@ func (p *Provider) flowResult(ctx context.Context, req app.VerifyRequest) (app.R
 		nin != "" && nin != req.Sub.NationalID {
 		return app.Result{Outcome: domain.Review, Reason: "identity_mismatch"}, nil
 	}
-	if !adapters.AddressMatches(req.Sub.Address, f.Data.Address.Data.Location.Address.Name) {
+	// Every part the customer gave must be in the address Dojah verified, not only the street:
+	// the parts are what a payment provider is later sent.
+	verified, a := f.Data.Address.Data.Location.Address.Name, req.Sub.Address
+	if !adapters.NigerianAddressMatches(a.Line1, a.Line2, a.City, a.State, a.PostalCode, verified) {
 		return app.Result{Outcome: domain.Review, Reason: "address_unverified"}, nil
 	}
 	return app.Result{Outcome: domain.Verified, Assured: domain.Tier2}, nil

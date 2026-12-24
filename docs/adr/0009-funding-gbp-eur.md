@@ -19,7 +19,7 @@ Opening an account: pilot list, active party with verified email (and phone when
 
 ## Account holder details
 
-Name, date of birth, document type, number and country come from the approved KYC case (the read is recorded). The provider also wants birth place, a structured address, and the document's country and expiry, which KYC does not hold: the customer supplies them, and the country must match and every word of street, city, state and post code must appear in the verified address.
+Name, date of birth, document type, number and the address come from the approved KYC case (the read is recorded). KYC holds the address in parts (line 1, line 2, city, state, postal code, country), so the provider gets them as verified: `street` is line 1 and line 2 joined, and the customer never retypes the address. The provider also wants birth place and the document's country and expiry, which KYC does not hold: the customer supplies those.
 
 ## Idempotency of `POST /funding/accounts`
 
@@ -64,4 +64,4 @@ Inbound, a bare hash is still accepted, because production receives them today.
 
 ## Accepted limits
 
-The provider accepts only unaccented Latin letters in names and a limited set in addresses; others cannot open an account. KYC holds the address as one line: an address verified without a city or post code cannot open an account, and the customer cannot resubmit at the same tier. Capturing address parts in KYC fixes both this and the looseness of matching them. No KweGo fee on deposits (the provider's net amount is credited). One name string is split into first, middle and last. The payer's identity is not screened by us: we rely on the provider's compliance status.
+The provider accepts only unaccented Latin letters in names and a limited set in addresses; others cannot open an account. A verified address without a postal code, or with characters the provider does not take, cannot open an account (`address_unsupported`); nothing lets the customer verify a corrected address at the same tier yet (see ADR 0010). A case sealed before addresses had parts holds its old line as line 1 with no city, so it cannot open an account either. No KweGo fee on deposits (the provider's net amount is credited). One name string is split into first, middle and last. The payer's identity is not screened by us: we rely on the provider's compliance status.

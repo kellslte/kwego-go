@@ -201,7 +201,7 @@ paths:
       summary: Submit details for the next tier
       description: |
         Tier 1 needs name, date of birth and country (and, in Nigeria, the 11-digit NIN). Tier 2
-        also needs document type, document number and address. A verification may finish later,
+        also needs document type, document number and address (line 1, city and country at least). A verification may finish later,
         or on the provider's page at `action_url`; poll `GET /kyc`. Five submissions a day.
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody:
@@ -219,7 +219,7 @@ paths:
                 country: { type: string, pattern: '^[A-Z]{2}$' }
                 document_type: { type: string }
                 document_number: { type: string, maxLength: 50 }
-                address: { type: string, maxLength: 300 }
+                address: { $ref: '#/components/schemas/Address' }
                 national_id: { type: string, pattern: '^[0-9]{11}$' }
       responses:
         default: { $ref: '#/components/responses/Problem' }
@@ -255,14 +255,10 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [street, city, post_code, country, document_country, document_expiry]
+              required: [document_country, document_expiry]
+              description: The address is the one verified by KYC; it is not sent here.
               properties:
                 birth_place: { type: string }
-                street: { type: string, description: 'Part of the verified address, with the house number' }
-                city: { type: string }
-                post_code: { type: string }
-                state: { type: string }
-                country: { type: string, pattern: '^[A-Z]{2}$' }
                 document_country: { type: string, pattern: '^[A-Z]{2}$' }
                 document_expiry: { type: string, format: date }
       responses:
@@ -271,7 +267,7 @@ paths:
         '202': { description: Pending, content: { application/json: { schema: { $ref: '#/components/schemas/FundingAccount' } } } }
         '403': { description: '`not_eligible`', $ref: '#/components/responses/Problem' }
         '409': { $ref: '#/components/responses/Problem' }
-        '422': { description: '`validation_failed` or `account_refused`', $ref: '#/components/responses/Problem' }
+        '422': { description: '`validation_failed`, `account_refused`, or `address_unsupported` (the verified address has no postal code or characters the provider does not take)', $ref: '#/components/responses/Problem' }
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer }
@@ -341,6 +337,17 @@ components:
               pointer: { type: string }
               code: { type: string }
               detail: { type: string }
+    Address:
+      type: object
+      additionalProperties: false
+      required: [line1, city, country]
+      properties:
+        line1: { type: string, maxLength: 120, description: Street and number }
+        line2: { type: string, maxLength: 120, description: 'Flat, building' }
+        city: { type: string, maxLength: 120 }
+        state: { type: string, maxLength: 120, description: 'State, province or county' }
+        postal_code: { type: string, maxLength: 120 }
+        country: { type: string, pattern: '^[A-Z]{2}$' }
     Case:
       type: object
       required: [id, target_tier, status, submitted_at]

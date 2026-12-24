@@ -156,7 +156,7 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 	deliver()
 	must(core.Identity.VerifyPhone(ctx, party, box.last["+447700900123"]))
 	_, err = core.Compliance.Submit(ctx, party, compliancedomain.Tier2, compliancedomain.Submission{FullName: "Ada Lovelace",
-		DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1234567", Address: "12 Analytical Row, London N1 7AA"})
+		DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1234567", Address: compliancedomain.Address{Line1: "12 Analytical Row", City: "London", PostalCode: "N1 7AA", Country: "GB"}})
 	must(err)
 	// Tokens are measured on the same clock, so sign in again after the advances.
 	tok, err = core.Identity.Login(ctx, email, pw, "test")
@@ -194,7 +194,7 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 		return res.StatusCode, string(raw)
 	}
 	idem := http.Header{"Idempotency-Key": {"k-1"}}
-	const request = `{"birth_place":"London","street":"12 Analytical Row","city":"London","post_code":"N1 7AA","country":"GB","document_country":"GB","document_expiry":"2031-01-01"}`
+	const request = `{"birth_place":"London","document_country":"GB","document_expiry":"2031-01-01"}`
 	create := func() (int, string) { return call("POST", "/funding/accounts", tok.Access, request, idem) }
 
 	if code, _ := call("POST", "/funding/accounts", "", request, idem); code != http.StatusUnauthorized {

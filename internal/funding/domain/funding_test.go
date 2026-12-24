@@ -1,6 +1,7 @@
 package domain_test
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 	"time"
@@ -45,34 +46,37 @@ func TestJudgeCreditsOnlyAFinalCleanConsistentPayin(t *testing.T) {
 	}
 }
 
-func TestDetailsMayStructureTheVerifiedAddressButNotReplaceIt(t *testing.T) {
+func TestDetailsAndTheVerifiedAddressTheProviderTakes(t *testing.T) {
 	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-	const verified = "12 Analytical Row, London, N1 7AA"
-	good := domain.Details{BirthPlace: "London", Street: "12 Analytical Row", City: "London", PostCode: "N1 7AA", Country: "GB", DocumentCountry: "GB", DocumentExpiry: "2030-01-01"}
-	if err := good.Validate(verified, "GB", now); err != nil {
+	addr := domain.Address{Line1: "12 Analytical Row", Line2: "Flat 3", City: "London", PostalCode: "N1 7AA", Country: "GB"}
+	good := domain.Details{BirthPlace: "London", DocumentCountry: "GB", DocumentExpiry: "2030-01-01"}
+	if err := good.Validate(addr, now); err != nil {
 		t.Fatal(err)
 	}
+	if addr.Street() != "12 Analytical Row, Flat 3" {
+		t.Fatalf("street: %q", addr.Street())
+	}
 	for name, change := range map[string]func(*domain.Details){
-		"other street":               func(d *domain.Details) { d.Street = "99 Elsewhere Road" },
-		"other post code":            func(d *domain.Details) { d.PostCode = "E1 1AA" },
-		"house number dropped":       func(d *domain.Details) { d.Street = "Analytical Row" },
-		"words moved about":          func(d *domain.Details) { d.Street, d.City = "London AA", "Row" },
-		"city taken from the street": func(d *domain.Details) { d.City = "Row" },
-		"punctuation only":           func(d *domain.Details) { d.Street, d.PostCode = ".", "-" },
-		"one word street":            func(d *domain.Details) { d.Street = "Row" },
-		"other city":                 func(d *domain.Details) { d.City = "Anywhere" },
-		"other state":                func(d *domain.Details) { d.State = "Elsewhere" },
-		"other residence":            func(d *domain.Details) { d.Country = "FR" },
-		"accented city":              func(d *domain.Details) { d.City = "Lóndon" },
-		"no document expiry":         func(d *domain.Details) { d.DocumentExpiry = "" },
-		"expiring within a month":    func(d *domain.Details) { d.DocumentExpiry = "2027-01-09" },
-		"bad country":                func(d *domain.Details) { d.Country = "gb" },
-		"expired document":           func(d *domain.Details) { d.DocumentExpiry = "2026-12-10" },
+		"no document expiry":      func(d *domain.Details) { d.DocumentExpiry = "" },
+		"expiring within a month": func(d *domain.Details) { d.DocumentExpiry = "2027-01-09" },
+		"bad document country":    func(d *domain.Details) { d.DocumentCountry = "gb" },
+		"accented birth place":    func(d *domain.Details) { d.BirthPlace = "Ìbàdàn" },
 	} {
 		d := good
 		change(&d)
-		if d.Validate(verified, "GB", now) == nil {
-			t.Errorf("%s accepted", name)
+		if err := d.Validate(addr, now); !errors.Is(err, domain.ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, change := range map[string]func(*domain.Address){
+		"no postal code": func(a *domain.Address) { a.PostalCode = "" },
+		"accented city":  func(a *domain.Address) { a.City = "Lóndon" },
+		"no country":     func(a *domain.Address) { a.Country = "" },
+	} {
+		a := addr
+		change(&a)
+		if err := good.Validate(a, now); !errors.Is(err, domain.ErrAddressUnsupported) {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }
@@ -82,23 +86,6 @@ func TestOnlyDocumentsTheProviderAccepts(t *testing.T) {
 		if got, ok := domain.DocumentType(in); got != want || ok != (want != "") {
 			t.Errorf("%q: %q %v", in, got, ok)
 		}
-	}
-}
-
-func TestAFlatNumberAndAnUnspacedPostCodeAreAccepted(t *testing.T) {
-	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	verified := "Flat 5, 12 Example Street, London E1 4AB"
-	d := domain.Details{Street: "12 Example Street", City: "London", PostCode: "E14AB", Country: "GB", DocumentCountry: "GB", DocumentExpiry: "2030-01-01"}
-	if err := d.Validate(verified, "GB", now); err != nil {
-		t.Fatal(err)
-	}
-	d.Street = "Example Street" // the house number dropped
-	if err := d.Validate(verified, "GB", now); err == nil {
-		t.Fatal("a street without its number must be refused")
-	}
-	d.Street, d.PostCode = "12 Example Street", "E14"
-	if err := d.Validate(verified, "GB", now); err == nil {
-		t.Fatal("half a post code must be refused")
 	}
 }
 
