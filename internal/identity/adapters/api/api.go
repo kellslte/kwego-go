@@ -40,17 +40,17 @@ type Handler struct {
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /auth/register", h.post(h.register))
-	mux.HandleFunc("POST /auth/register/resend", h.post(h.resend))
-	mux.HandleFunc("POST /auth/verify-email", h.post(h.verifyEmail))
-	mux.HandleFunc("POST /auth/login", h.post(h.login))
-	mux.HandleFunc("POST /auth/refresh", h.post(h.refresh))
-	mux.HandleFunc("POST /auth/logout", h.post(h.logout))
-	mux.HandleFunc("POST /auth/password-reset", h.post(h.resetRequest))
-	mux.HandleFunc("POST /auth/password-reset/confirm", h.post(h.resetConfirm))
-	mux.HandleFunc("GET /me", h.authed(h.me))
-	mux.HandleFunc("POST /me/phone", h.post(h.authed(h.startPhone)))
-	mux.HandleFunc("POST /me/phone/verify", h.post(h.authed(h.verifyPhone)))
+	mux.HandleFunc("POST /v1/auth/register", h.post(h.register))
+	mux.HandleFunc("POST /v1/auth/register/resend", h.post(h.resend))
+	mux.HandleFunc("POST /v1/auth/verify-email", h.post(h.verifyEmail))
+	mux.HandleFunc("POST /v1/auth/login", h.post(h.login))
+	mux.HandleFunc("POST /v1/auth/refresh", h.post(h.refresh))
+	mux.HandleFunc("POST /v1/auth/logout", h.post(h.logout))
+	mux.HandleFunc("POST /v1/auth/password-reset", h.post(h.resetRequest))
+	mux.HandleFunc("POST /v1/auth/password-reset/confirm", h.post(h.resetConfirm))
+	mux.HandleFunc("GET /v1/me", h.authed(h.me))
+	mux.HandleFunc("POST /v1/me/phone", h.post(h.authed(h.startPhone)))
+	mux.HandleFunc("POST /v1/me/phone/verify", h.post(h.authed(h.verifyPhone)))
 }
 
 type partyKey struct{}

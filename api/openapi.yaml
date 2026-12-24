@@ -19,7 +19,8 @@ info:
     registered, and every code that does not verify is the same 422, so the API cannot be used to
     find accounts.
 servers:
-  - url: /
+  - url: /v1
+    description: Every path below is under /v1. A breaking change is a new version, never a flag.
 security:
   - bearer: []
 paths:
@@ -225,7 +226,7 @@ paths:
         default: { $ref: '#/components/responses/Problem' }
         '202':
           description: Opened; see `status`
-          headers: { Location: { schema: { type: string, const: /kyc } } }
+          headers: { Location: { schema: { type: string, const: /v1/kyc } } }
           content: { application/json: { schema: { $ref: '#/components/schemas/Case' } } }
         '403': { description: '`account_not_active`', $ref: '#/components/responses/Problem' }
         '409': { description: '`verification_in_progress` or `tier_not_higher`', $ref: '#/components/responses/Problem' }

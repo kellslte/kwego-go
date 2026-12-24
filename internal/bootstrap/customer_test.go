@@ -86,21 +86,21 @@ func TestCustomerJourneyOverHTTP(t *testing.T) {
 
 	const email, password = "grace@example.com", "a long customer password"
 	// Sign-up answers the same for a new and an existing address.
-	expect(http.StatusAccepted, "POST", "/auth/register", `{"email":"`+email+`"}`, nil)
+	expect(http.StatusAccepted, "POST", "/v1/auth/register", `{"email":"`+email+`"}`, nil)
 	deliver()
-	expect(http.StatusAccepted, "POST", "/auth/register", `{"email":"`+email+`"}`, nil)
+	expect(http.StatusAccepted, "POST", "/v1/auth/register", `{"email":"`+email+`"}`, nil)
 	deliver() // a repeat may send a new code, which replaces the first
-	expect(http.StatusUnprocessableEntity, "POST", "/auth/verify-email", `{"email":"`+email+`","code":"000000","password":"`+password+`"}`, nil)
-	if raw := expect(http.StatusUnprocessableEntity, "POST", "/auth/verify-email", `{"email":"`+email+`","code":"x","password":"short"}`, nil); !strings.Contains(raw, `"/password"`) {
+	expect(http.StatusUnprocessableEntity, "POST", "/v1/auth/verify-email", `{"email":"`+email+`","code":"000000","password":"`+password+`"}`, nil)
+	if raw := expect(http.StatusUnprocessableEntity, "POST", "/v1/auth/verify-email", `{"email":"`+email+`","code":"x","password":"short"}`, nil); !strings.Contains(raw, `"/password"`) {
 		t.Fatalf("the weak field is named: %s", raw)
 	}
-	expect(http.StatusNoContent, "POST", "/auth/verify-email", `{"email":"`+email+`","code":"`+box.last[email]+`","password":"`+password+`"}`, nil)
+	expect(http.StatusNoContent, "POST", "/v1/auth/verify-email", `{"email":"`+email+`","code":"`+box.last[email]+`","password":"`+password+`"}`, nil)
 
 	// Shape and headers are enforced.
-	if code, _, _ := call("POST", "/auth/login", `{"email":"`+email+`","password":"`+password+`","extra":1}`, nil); code != http.StatusBadRequest {
+	if code, _, _ := call("POST", "/v1/auth/login", `{"email":"`+email+`","password":"`+password+`","extra":1}`, nil); code != http.StatusBadRequest {
 		t.Fatalf("an unknown field was accepted: %d", code)
 	}
-	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/auth/login", strings.NewReader(`{}`))
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/auth/login", strings.NewReader(`{}`))
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func TestCustomerJourneyOverHTTP(t *testing.T) {
 	if res.StatusCode != http.StatusBadRequest {
 		t.Fatalf("no Idempotency-Key: %v", res.StatusCode)
 	}
-	expect(http.StatusUnauthorized, "POST", "/auth/login", `{"email":"`+email+`","password":"wrong password here"}`, nil)
+	expect(http.StatusUnauthorized, "POST", "/v1/auth/login", `{"email":"`+email+`","password":"wrong password here"}`, nil)
 
 	type tokens struct {
 		TokenType    string `json:"token_type"`
@@ -117,7 +117,7 @@ func TestCustomerJourneyOverHTTP(t *testing.T) {
 		RefreshToken string `json:"refresh_token"`
 	}
 	var t1 tokens
-	expect(http.StatusOK, "POST", "/auth/login", `{"email":"`+email+`","password":"`+password+`","device":"test"}`, &t1)
+	expect(http.StatusOK, "POST", "/v1/auth/login", `{"email":"`+email+`","password":"`+password+`","device":"test"}`, &t1)
 	if t1.TokenType != "Bearer" || t1.AccessToken == "" || t1.RefreshToken == "" {
 		t.Fatalf("tokens: %+v", t1)
 	}
@@ -128,15 +128,15 @@ func TestCustomerJourneyOverHTTP(t *testing.T) {
 		Email   string `json:"email"`
 		Phone   string `json:"phone"`
 	}
-	expect(http.StatusOK, "GET", "/me", "", &me)
+	expect(http.StatusOK, "GET", "/v1/me", "", &me)
 	if me.Email != email || me.Phone != "" {
 		t.Fatalf("me: %+v", me)
 	}
-	expect(http.StatusUnprocessableEntity, "POST", "/me/phone", `{"phone":"07700 900123"}`, nil)
-	expect(http.StatusAccepted, "POST", "/me/phone", `{"phone":"+447700900123"}`, nil)
+	expect(http.StatusUnprocessableEntity, "POST", "/v1/me/phone", `{"phone":"07700 900123"}`, nil)
+	expect(http.StatusAccepted, "POST", "/v1/me/phone", `{"phone":"+447700900123"}`, nil)
 	deliver()
-	expect(http.StatusNoContent, "POST", "/me/phone/verify", `{"code":"`+box.last["+447700900123"]+`"}`, nil)
-	expect(http.StatusOK, "GET", "/me", "", &me)
+	expect(http.StatusNoContent, "POST", "/v1/me/phone/verify", `{"code":"`+box.last["+447700900123"]+`"}`, nil)
+	expect(http.StatusOK, "GET", "/v1/me", "", &me)
 	if me.Phone != "+447700900123" {
 		t.Fatalf("verified phone: %+v", me)
 	}
@@ -150,54 +150,54 @@ func TestCustomerJourneyOverHTTP(t *testing.T) {
 		} `json:"case"`
 	}
 	var k kyc
-	expect(http.StatusOK, "GET", "/kyc", "", &k)
+	expect(http.StatusOK, "GET", "/v1/kyc", "", &k)
 	if k.Tier != 0 || k.Case != nil {
 		t.Fatalf("before: %+v", k)
 	}
-	expect(http.StatusUnprocessableEntity, "POST", "/kyc", `{"target_tier":1,"full_name":"Grace Hopper","date_of_birth":"not a date","country":"GB"}`, nil)
+	expect(http.StatusUnprocessableEntity, "POST", "/v1/kyc", `{"target_tier":1,"full_name":"Grace Hopper","date_of_birth":"not a date","country":"GB"}`, nil)
 	key = "kyc-1"
-	_, h, first := call("POST", "/kyc", `{"target_tier":1,"full_name":"Grace Hopper","date_of_birth":"1990-12-09","country":"GB"}`, nil)
-	if h.Get("Location") != "/kyc" || !strings.Contains(first, `"status":"approved"`) || strings.Contains(first, "reason") {
+	_, h, first := call("POST", "/v1/kyc", `{"target_tier":1,"full_name":"Grace Hopper","date_of_birth":"1990-12-09","country":"GB"}`, nil)
+	if h.Get("Location") != "/v1/kyc" || !strings.Contains(first, `"status":"approved"`) || strings.Contains(first, "reason") {
 		t.Fatalf("submit: %s", first)
 	}
 	// A retry with the same key gets the same case back, not a second verification.
-	if _, _, again := call("POST", "/kyc", `{"target_tier":1,"full_name":"Grace Hopper","date_of_birth":"1990-12-09","country":"GB"}`, nil); again != first {
+	if _, _, again := call("POST", "/v1/kyc", `{"target_tier":1,"full_name":"Grace Hopper","date_of_birth":"1990-12-09","country":"GB"}`, nil); again != first {
 		t.Fatalf("replay: %s, first %s", again, first)
 	}
-	expect(http.StatusUnprocessableEntity, "POST", "/kyc", `{"target_tier":2,"full_name":"Grace Hopper","date_of_birth":"1990-12-09","country":"GB"}`, nil)
+	expect(http.StatusUnprocessableEntity, "POST", "/v1/kyc", `{"target_tier":2,"full_name":"Grace Hopper","date_of_birth":"1990-12-09","country":"GB"}`, nil)
 	key = ""
-	expect(http.StatusOK, "GET", "/kyc", "", &k)
+	expect(http.StatusOK, "GET", "/v1/kyc", "", &k)
 	if k.Tier != 1 || k.Case == nil || k.Case.Status != "approved" {
 		t.Fatalf("after: %+v", k)
 	}
-	expect(http.StatusConflict, "POST", "/kyc", `{"target_tier":1,"full_name":"Grace Hopper","date_of_birth":"1990-12-09","country":"GB"}`, nil)
+	expect(http.StatusConflict, "POST", "/v1/kyc", `{"target_tier":1,"full_name":"Grace Hopper","date_of_birth":"1990-12-09","country":"GB"}`, nil)
 
 	// Refresh rotates; the old refresh token then ends the session.
 	var t2 tokens
-	expect(http.StatusOK, "POST", "/auth/refresh", `{"refresh_token":"`+t1.RefreshToken+`"}`, &t2)
-	expect(http.StatusUnauthorized, "POST", "/auth/refresh", `{"refresh_token":"`+t1.RefreshToken+`"}`, nil)
-	expect(http.StatusUnauthorized, "GET", "/me", "", nil)
+	expect(http.StatusOK, "POST", "/v1/auth/refresh", `{"refresh_token":"`+t1.RefreshToken+`"}`, &t2)
+	expect(http.StatusUnauthorized, "POST", "/v1/auth/refresh", `{"refresh_token":"`+t1.RefreshToken+`"}`, nil)
+	expect(http.StatusUnauthorized, "GET", "/v1/me", "", nil)
 
 	// Logout ends a session; its token no longer works.
 	access = ""
 	var t3 tokens
-	expect(http.StatusOK, "POST", "/auth/login", `{"email":"`+email+`","password":"`+password+`"}`, &t3)
+	expect(http.StatusOK, "POST", "/v1/auth/login", `{"email":"`+email+`","password":"`+password+`"}`, &t3)
 	access = t3.AccessToken
-	expect(http.StatusNoContent, "POST", "/auth/logout", "", nil)
-	expect(http.StatusUnauthorized, "GET", "/kyc", "", nil)
+	expect(http.StatusNoContent, "POST", "/v1/auth/logout", "", nil)
+	expect(http.StatusUnauthorized, "GET", "/v1/kyc", "", nil)
 
 	// Password reset answers the same for an unknown address, and works for a known one.
 	access = ""
-	expect(http.StatusAccepted, "POST", "/auth/password-reset", `{"email":"nobody@example.com"}`, nil)
-	expect(http.StatusAccepted, "POST", "/auth/password-reset", `{"email":"`+email+`"}`, nil)
+	expect(http.StatusAccepted, "POST", "/v1/auth/password-reset", `{"email":"nobody@example.com"}`, nil)
+	expect(http.StatusAccepted, "POST", "/v1/auth/password-reset", `{"email":"`+email+`"}`, nil)
 	deliver()
-	expect(http.StatusNoContent, "POST", "/auth/password-reset/confirm", `{"email":"`+email+`","code":"`+box.last[email]+`","password":"another long password"}`, nil)
-	expect(http.StatusUnauthorized, "POST", "/auth/login", `{"email":"`+email+`","password":"`+password+`"}`, nil)
-	expect(http.StatusOK, "POST", "/auth/login", `{"email":"`+email+`","password":"another long password"}`, nil)
+	expect(http.StatusNoContent, "POST", "/v1/auth/password-reset/confirm", `{"email":"`+email+`","code":"`+box.last[email]+`","password":"another long password"}`, nil)
+	expect(http.StatusUnauthorized, "POST", "/v1/auth/login", `{"email":"`+email+`","password":"`+password+`"}`, nil)
+	expect(http.StatusOK, "POST", "/v1/auth/login", `{"email":"`+email+`","password":"another long password"}`, nil)
 
 	// Repeated failures from one address are limited, and say when to come back.
 	for range 40 {
-		if code, h, _ := call("POST", "/auth/login", `{"email":"`+email+`","password":"wrong password here"}`, nil); code == http.StatusTooManyRequests {
+		if code, h, _ := call("POST", "/v1/auth/login", `{"email":"`+email+`","password":"wrong password here"}`, nil); code == http.StatusTooManyRequests {
 			if h.Get("Retry-After") == "" {
 				t.Fatal("429 without Retry-After")
 			}

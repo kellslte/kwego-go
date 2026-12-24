@@ -195,12 +195,12 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 	}
 	idem := http.Header{"Idempotency-Key": {"k-1"}}
 	const request = `{"birth_place":"London","document_country":"GB","document_expiry":"2031-01-01"}`
-	create := func() (int, string) { return call("POST", "/funding/accounts", tok.Access, request, idem) }
+	create := func() (int, string) { return call("POST", "/v1/funding/accounts", tok.Access, request, idem) }
 
-	if code, _ := call("POST", "/funding/accounts", "", request, idem); code != http.StatusUnauthorized {
+	if code, _ := call("POST", "/v1/funding/accounts", "", request, idem); code != http.StatusUnauthorized {
 		t.Fatalf("no token: %d", code)
 	}
-	if code, _ := call("POST", "/funding/accounts", tok.Access, request, nil); code != http.StatusBadRequest {
+	if code, _ := call("POST", "/v1/funding/accounts", tok.Access, request, nil); code != http.StatusBadRequest {
 		t.Fatalf("no idempotency key: %d", code)
 	}
 	if code, _ := create(); code != http.StatusForbidden || cj.created != 0 {
@@ -287,7 +287,7 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 	sweep()
 	tok, err = core.Identity.Login(ctx, email, pw, "test") // the access token has aged out
 	must(err)
-	code, body = call("GET", "/funding/accounts", tok.Access, "", nil)
+	code, body = call("GET", "/v1/funding/accounts", tok.Access, "", nil)
 	if code != http.StatusOK || !strings.Contains(body, iban) || strings.Contains(body, "GB00FAKE") {
 		t.Fatalf("the IBAN is the one the provider reports when asked: %d %s", code, body)
 	}
@@ -419,10 +419,10 @@ func TestFundingFromAccountToWallet(t *testing.T) {
 	must(core.Identity.VerifyEmail(ctx, other, box.last[other], pw))
 	bob, err := core.Identity.Login(ctx, other, pw, "test")
 	must(err)
-	if code, body := call("GET", "/funding/accounts", bob.Access, "", nil); code != http.StatusOK || strings.Contains(body, iban) {
+	if code, body := call("GET", "/v1/funding/accounts", bob.Access, "", nil); code != http.StatusOK || strings.Contains(body, iban) {
 		t.Fatalf("another customer's view: %d %s", code, body)
 	}
-	if code, _ := call("POST", "/funding/accounts", bob.Access, request, idem); code != http.StatusForbidden {
+	if code, _ := call("POST", "/v1/funding/accounts", bob.Access, request, idem); code != http.StatusForbidden {
 		t.Fatalf("not on the pilot list: %d", code)
 	}
 

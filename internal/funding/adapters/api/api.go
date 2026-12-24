@@ -32,8 +32,8 @@ type Handler struct {
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /funding/accounts", h.authed(h.list))
-	mux.HandleFunc("POST /funding/accounts", h.authed(h.create))
+	mux.HandleFunc("GET /v1/funding/accounts", h.authed(h.list))
+	mux.HandleFunc("POST /v1/funding/accounts", h.authed(h.create))
 }
 
 func (h *Handler) authed(next func(http.ResponseWriter, *http.Request, id.ID)) http.HandlerFunc {
