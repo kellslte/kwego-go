@@ -59,6 +59,9 @@ func TestReadJSONRefusesWhatIsNotTheShape(t *testing.T) {
 	for body, want := range map[string]int{
 		`{"a":"x"}`: 0, `{"a":"x","b":1}`: 400, `{"a":"x"} {"a":"y"}`: 400, `not json`: 400,
 		`{"a":"` + strings.Repeat("x", MaxRequest) + `"}`: 413,
+		// A valid object that fits, followed by more than the limit, is too large, not malformed.
+		`{"a":"x"}` + strings.Repeat(" ", MaxRequest):               413,
+		`{"a":"x"} {"a":"` + strings.Repeat("x", MaxRequest) + `"}`: 413,
 	} {
 		w := httptest.NewRecorder()
 		ok := ReadJSON(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body)), &dst)

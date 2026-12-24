@@ -99,8 +99,14 @@ func ReadJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxRequest))
 	dec.DisallowUnknownFields()
 	err := dec.Decode(dst)
-	if err == nil && dec.Decode(&struct{}{}) != io.EOF {
-		err = errors.New("trailing data")
+	if err == nil {
+		// Keep the trailing read's own error: past the size limit it is a MaxBytesError (413), not
+		// just "trailing data" (400).
+		if err = dec.Decode(&struct{}{}); err == nil {
+			err = errors.New("trailing data")
+		} else if err == io.EOF {
+			err = nil
+		}
 	}
 	if err != nil {
 		var tooBig *http.MaxBytesError
