@@ -425,6 +425,14 @@ func TestPhoneVerification(t *testing.T) {
 	if p, _ = e.store.GetParty(ctx, party); !p.PhoneVerified() || p.Phone != "+447700900999" {
 		t.Fatalf("after proof: %+v", p)
 	}
+	// Once proved, the code is spent: neither a wrong code nor a repeat of the right one may report
+	// success, even though the number is already the account's verified number.
+	if err := e.svc.VerifyPhone(ctx, party, "000000"); !errors.Is(err, app.ErrVerificationFailed) {
+		t.Fatalf("wrong code on a verified number: %v", err)
+	}
+	if err := e.svc.VerifyPhone(ctx, party, "123456"); !errors.Is(err, app.ErrVerificationFailed) {
+		t.Fatalf("repeat of a spent code: %v", err)
+	}
 }
 
 // Parallel wrong guesses must all be counted, or lockout can be skipped by racing it.

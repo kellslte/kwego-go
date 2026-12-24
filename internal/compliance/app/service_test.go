@@ -480,7 +480,7 @@ func TestNigerianSubmissionNeedsAnElevenDigitNIN(t *testing.T) {
 
 func TestTierTwoIsNeverApprovedByTheProviderAlone(t *testing.T) {
 	e, _ := setup(t)
-	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: "1 High St"}
+	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: domain.Address{Line1: "1 High Street", City: "London", PostalCode: "N1 1AA", Country: "GB"}}
 	c, err := e.svc.Submit(context.Background(), e.party, domain.Tier2, d2)
 	if err != nil || c.Status != domain.ManualReview || c.Reason != "tier_two_manual_check" || e.tier(t) != domain.Tier0 {
 		t.Fatalf("the typed document number and address are unverified: %+v %v", c, err)
@@ -562,7 +562,7 @@ func TestLosingTheSessionRaceReturnsTheStoredSessionNotOurOwn(t *testing.T) {
 func TestTierTwoIsApprovedOnlyWhenTheProviderChecksCoveredIt(t *testing.T) {
 	e, _ := setup(t)
 	e.kyc.result = app.Result{Outcome: domain.Verified, Assured: domain.Tier2}
-	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: "1 High St"}
+	d2 := domain.Submission{FullName: "Ada Lovelace", DateOfBirth: "1990-05-17", Country: "GB", DocumentType: "passport", DocumentNumber: "X1", Address: domain.Address{Line1: "1 High Street", City: "London", PostalCode: "N1 1AA", Country: "GB"}}
 	c, err := e.svc.Submit(context.Background(), e.party, domain.Tier2, d2)
 	if err != nil || c.Status != domain.Approved || e.tier(t) != domain.Tier2 {
 		t.Fatalf("%+v %v", c, err)

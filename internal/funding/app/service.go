@@ -103,7 +103,7 @@ func (s *Service) RequestAccount(ctx context.Context, party id.ID, details domai
 		return domain.Account{}, err
 	}
 	now := s.d.Clock.Now()
-	if err := details.Validate(c.Address, c.Country, now); err != nil {
+	if err := details.Validate(c.Address, now); err != nil {
 		return domain.Account{}, err
 	}
 	// ponytail: the verified record holds one name string; first word is the first name, last
@@ -138,7 +138,7 @@ func (s *Service) RequestAccount(ctx context.Context, party id.ID, details domai
 		ClientOrder: a.ID.String(), CustomerID: party.String(),
 		FirstName: name[0], MiddleName: strings.Join(name[1:len(name)-1], " "), LastName: name[len(name)-1],
 		Email: c.Email, Phone: c.Phone, BirthDate: c.DateOfBirth,
-		DocumentType: document, DocumentNumber: c.DocumentNumber, Details: details,
+		DocumentType: document, DocumentNumber: c.DocumentNumber, Address: c.Address, Details: details,
 	})
 	switch {
 	case errors.Is(err, ErrProviderRejected):

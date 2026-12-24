@@ -49,12 +49,12 @@ const SubmissionsPerDay = 5
 // for storage; it is never logged and never part of a Case.
 type Submission struct {
 	FullName       string
-	DateOfBirth    string // YYYY-MM-DD
-	Country        string // ISO 3166-1 alpha-2
-	DocumentType   string // required for tier 2
-	DocumentNumber string // required for tier 2
-	Address        string // required for tier 2
-	NationalID     string // required for Nigeria: the 11-digit NIN
+	DateOfBirth    string  // YYYY-MM-DD
+	Country        string  // ISO 3166-1 alpha-2
+	DocumentType   string  // required for tier 2
+	DocumentNumber string  // required for tier 2
+	Address        Address // required for tier 2
+	NationalID     string  // required for Nigeria: the 11-digit NIN
 }
 
 func (s Submission) Validate(target Tier, now time.Time) error {
@@ -70,7 +70,9 @@ func (s Submission) Validate(target Tier, now time.Time) error {
 		return ErrInvalid
 	}
 	if target >= Tier2 {
-		if s.DocumentType == "" || s.DocumentNumber == "" || len(s.DocumentNumber) > 50 || strings.TrimSpace(s.Address) == "" || len(s.Address) > 300 {
+		if s.DocumentType == "" || s.DocumentNumber == "" || len(s.DocumentNumber) > 50 || s.Address.Validate() != nil ||
+			s.Address.Country != s.Country { // the residence verification was routed by
+
 			return ErrInvalid
 		}
 	}

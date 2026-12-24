@@ -125,7 +125,9 @@ func (c fundingCustomers) Customer(ctx context.Context, party id.ID) (fundingapp
 		return fundingapp.Customer{}, err
 	}
 	return fundingapp.Customer{FullName: who.FullName, DateOfBirth: who.DateOfBirth, DocumentType: who.DocumentType,
-		DocumentNumber: who.DocumentNumber, Address: who.Address, Country: who.Country, Email: email, Phone: phone}, nil
+		DocumentNumber: who.DocumentNumber, Country: who.Country, Email: email, Phone: phone,
+		Address: fundingdomain.Address{Line1: who.Address.Line1, Line2: who.Address.Line2, City: who.Address.City,
+			State: who.Address.State, PostalCode: who.Address.PostalCode, Country: who.Address.Country}}, nil
 }
 
 type fundingEligibility struct{ svc *eligapp.Service }

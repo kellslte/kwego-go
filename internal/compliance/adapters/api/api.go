@@ -106,14 +106,14 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request, party id.ID) {
 }
 
 type submission struct {
-	TargetTier     int    `json:"target_tier"`
-	FullName       string `json:"full_name"`
-	DateOfBirth    string `json:"date_of_birth"`
-	Country        string `json:"country"`
-	DocumentType   string `json:"document_type"`
-	DocumentNumber string `json:"document_number"`
-	Address        string `json:"address"`
-	NationalID     string `json:"national_id"`
+	TargetTier     int            `json:"target_tier"`
+	FullName       string         `json:"full_name"`
+	DateOfBirth    string         `json:"date_of_birth"`
+	Country        string         `json:"country"`
+	DocumentType   string         `json:"document_type"`
+	DocumentNumber string         `json:"document_number"`
+	Address        domain.Address `json:"address"`
+	NationalID     string         `json:"national_id"`
 }
 
 // submit opens a verification. A retry with the same Idempotency-Key answers with the case the

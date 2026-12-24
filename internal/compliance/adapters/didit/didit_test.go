@@ -212,9 +212,9 @@ func TestTierTwoUsesItsOwnWorkflowAndNeedsDocumentAndAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := r
-	open.Session, open.Sub.Address = "", "1 High Street"
+	open.Session, open.Sub.Address = "", domain.Address{Line1: "1 High Street", City: "London", Country: "GB"}
 	if res, err := p.Verify(context.Background(), open); err != nil || res.Outcome != domain.Pending || created["workflow_id"] != "wf-2" ||
-		fmt.Sprint(created["expected_details"]) != "map[address:1 High Street country:GBR]" {
+		fmt.Sprint(created["expected_details"]) != "map[address:1 High Street, London, GB country:GBR]" {
 		t.Fatalf("%+v %v %v", res, err, created)
 	}
 	// A session opened on the Tier 1 flow still counts, but only for Tier 1.

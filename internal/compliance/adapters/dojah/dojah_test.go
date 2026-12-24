@@ -172,7 +172,7 @@ func (v *vendor) provider(t *testing.T, widget string) *dojah.Provider {
 func tier2(session string) app.VerifyRequest {
 	r := req()
 	r.Target, r.Session = domain.Tier2, session
-	r.Sub.DocumentType, r.Sub.DocumentNumber, r.Sub.Address = "passport", "A 123-456", "1 Example Street"
+	r.Sub.DocumentType, r.Sub.DocumentNumber, r.Sub.Address = "passport", "A 123-456", domain.Address{Line1: "1 Example Street", City: "Akure", Country: "NG"}
 	return r
 }
 
@@ -242,6 +242,7 @@ func TestHostedFlowResults(t *testing.T) {
 		{"namesake's ID", result("Completed", "DJ-1", true, true, true, "Ada", "A123456", "1985-05-05"), domain.Review, "identity_mismatch"},
 		{"another NIN", result("Completed", "DJ-1", true, true, true, "Ada", "A123456", "", "99999999999"), domain.Review, "identity_mismatch"},
 		{"another address", result("Completed", "DJ-1", true, true, true, "Ada", "A123456", "", "", "12 Example Close, Akure"), domain.Review, "address_unverified"},
+		{"the street, in another city", result("Completed", "DJ-1", true, true, true, "Ada", "A123456", "", "", "1 Example Street, Ibadan, Nigeria"), domain.Review, "address_unverified"},
 	} {
 		res, err := (&vendor{result: c.body}).provider(t, "w").Verify(context.Background(), tier2("DJ-1"))
 		if err != nil || res.Outcome != c.out || res.Reason != c.reason {
