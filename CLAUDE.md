@@ -1,6 +1,6 @@
 # CLAUDE.md — Local Build Standards (this machine only)
 
-Supplements `AGENTS.md` (access control, git flow, secrets, terminology, architecture rules — read that too). This file governs _how_ code gets built here, not access. The design is specified in `Kwego_Go_Platform_Spec_2026-12-09.md` and its findings in `Kwego_Platform_Audit_2026-12-09.md` (both kept outside this repository, in `~/Documents/Personal/Kwego/reports/`); `docs/adr/` records decisions taken, and `docs/invariants.md` is the charter every money feature must keep.
+Supplements `AGENTS.md` (access control, git flow, secrets, terminology, architecture rules — read that too). This file governs _how_ code gets built here, not access. All documentation and planning lives in `docs/` (index: `docs/README.md`). The design is specified in `docs/spec/platform-spec.md` and the phased plan is `docs/plan/implementation-plan.md`. The original audit and specs are confidential and are not in this public repository; the spec carries everything from them that the code needs. `docs/adr/` records decisions taken, and `docs/invariants.md` is the charter every money feature must keep. The Laravel application is a reference only.
 
 ## Ponytail — required for new features and refactors
 

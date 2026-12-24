@@ -1,6 +1,6 @@
 # ADR 0011: Migration strategy: move customers whole, new customers first
 
-Status: proposed. The owner decided on 2026-12-23 to migrate the Laravel app to Go. The strategy below is a recommendation; decisions C-1 to C-6 (end of this ADR) need the owner's answer before phase M4. Source: `Kwego_Go_Migration_Spec_v2_2026-12-23.md`, Part C (kept outside this repository, in `~/Documents/Personal/Kwego/reports/`). This ADR replaces the spec v1 §15.1 rule of routing traffic to each system per capability.
+Status: proposed. The owner decided on 2026-12-23 to migrate the Laravel app to Go. The strategy below is a recommendation; decisions C-1 to C-6 (end of this ADR) need the owner's answer before phase M4. Source: spec v2 Part C (confidential, kept outside this repository), carried into [`docs/spec/platform-spec.md`](../spec/platform-spec.md) §17; phases tracked in [`docs/plan/implementation-plan.md`](../plan/implementation-plan.md). This ADR replaces the spec v1 §15.1 rule of routing traffic to each system per capability.
 
 ## Context
 
