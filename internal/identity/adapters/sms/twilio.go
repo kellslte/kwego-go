@@ -68,7 +68,7 @@ func (t *Twilio) Send(ctx context.Context, to, body string) error {
 	} else {
 		form.Set("From", t.cfg.From)
 	}
-	u := t.base.JoinPath("2010-04-01", "Accounts", t.cfg.AccountSID, "Messages.json")
+	u := t.base.JoinPath("2010-04-01", "Accounts", url.PathEscape(t.cfg.AccountSID), "Messages.json") // the SID is checked by NewTwilio; escaped so no element can climb out of the path
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
