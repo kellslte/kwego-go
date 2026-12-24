@@ -4,6 +4,11 @@
 // personal data) and enqueues them, and Relay delivers them later through a Sender. A slow or
 // failing mail provider therefore never slows a request or reveals, by timing or by error, whether
 // an address has an account.
+//
+// Delivery is at least once. Email and SMS vendors take no idempotency key, so if a vendor accepts
+// a message and recording that fails even after the bounded retries in markDone, the message is
+// sent again once its lease ends. A repeated verification code or notice is the accepted cost;
+// a lost one is not.
 package notify
 
 import (
@@ -84,10 +89,24 @@ const MaxAttempts = 8
 // sendTimeout bounds one delivery. It stays under the worker's shutdown grace.
 const sendTimeout = 30 * time.Second
 
+// Queue is the part of outbox.Store the relay uses.
+type Queue interface {
+	Claim(ctx context.Context, topic string, limit int, now time.Time, lease time.Duration) ([]outbox.Message, error)
+	Done(ctx context.Context, id int64, now time.Time) error
+	Retry(ctx context.Context, id int64, at time.Time) error
+}
+
+// claimLease is how long a claimed batch is hidden from other workers.
+const claimLease = 2 * time.Minute
+
+// doneBackoff spaces the retries of recording a delivery. Their sum stays far below claimLease, so
+// a database blip does not hand an accepted message to another pass to send again.
+var doneBackoff = []time.Duration{50 * time.Millisecond, 250 * time.Millisecond, time.Second, 3 * time.Second}
+
 // Relay delivers queued messages. A failed one is retried with exponential backoff (1m, 2m, 4m, ...
 // capped at 1h) up to MaxAttempts, after which the message is dropped and its payload blanked.
 type Relay struct {
-	Store  *outbox.Store
+	Store  Queue
 	Keys   *crypto.Keyring
 	Sender Sender
 	Clock  clock.Clock
@@ -102,7 +121,7 @@ func (r Relay) Pass(ctx context.Context) (sent, failed int, err error) {
 	if batch <= 0 {
 		batch = 50
 	}
-	msgs, err := r.Store.Claim(ctx, topic, batch, now, 2*time.Minute)
+	msgs, err := r.Store.Claim(ctx, topic, batch, now, claimLease)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -162,15 +181,31 @@ func (r Relay) Pass(ctx context.Context) (sent, failed int, err error) {
 			}
 			continue
 		}
-		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		derr = r.Store.Done(wctx, m.ID, r.Clock.Now())
-		cancel()
-		if derr != nil {
+		// The vendor has the message: recording that must not fail on a blip, or the message is
+		// sent twice.
+		if derr = r.markDone(ctx, m.ID); derr != nil {
+			if r.Log != nil {
+				r.Log.Error("message sent but not recorded as delivered: it will be sent again when its lease ends", "message_id", m.ID, "error", derr.Error())
+			}
 			return sent, failed, derr
 		}
 		sent++
 	}
 	return sent, failed, nil
+}
+
+// markDone records a delivered message, retrying a failed write a few times within the lease.
+func (r Relay) markDone(ctx context.Context, id int64) error {
+	var err error
+	for i := 0; ; i++ {
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err = r.Store.Done(wctx, id, r.Clock.Now())
+		cancel()
+		if err == nil || i == len(doneBackoff) {
+			return err
+		}
+		time.Sleep(doneBackoff[i])
+	}
 }
 
 func (r Relay) deliver(ctx context.Context, m outbox.Message) error {
