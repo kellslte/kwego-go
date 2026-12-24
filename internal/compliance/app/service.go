@@ -22,6 +22,8 @@ var (
 	ErrNotWired   = errors.New("compliance: provider is not connected")
 	ErrUnknown    = errors.New("compliance: unrecognised provider answer")
 	ErrNotBlocked = errors.New("compliance: the party is not blocked")
+	// ErrKeyReused: an idempotency key already opened a case for a different tier.
+	ErrKeyReused = errors.New("compliance: the idempotency key was used for another submission")
 	// ErrScreeningManual is what a Screener returns when it cannot screen this party and a person must.
 	ErrScreeningManual = errors.New("compliance: screening for this party is manual")
 	// ErrScreeningHit refuses a hand approval: the lists name this party and no reviewer was told.
@@ -127,8 +129,10 @@ type Standing struct {
 }
 
 type Store interface {
-	InsertCase(ctx context.Context, c domain.Case, sealed string, e Event) error // domain.ErrCaseOpen
-	GetCase(ctx context.Context, cid id.ID) (domain.Case, string, error)         // case + sealed PII
+	InsertCase(ctx context.Context, c domain.Case, sealed string, e Event) error // domain.ErrCaseOpen, domain.ErrDuplicateKey
+	// CaseByKey is the party's case opened with this idempotency key; domain.ErrNotFound if none.
+	CaseByKey(ctx context.Context, party id.ID, key string) (domain.Case, error)
+	GetCase(ctx context.Context, cid id.ID) (domain.Case, string, error) // case + sealed PII
 	// SaveCase is optimistic and, when raiseTo > 0, raises the party's tier in the same transaction.
 	SaveCase(ctx context.Context, before, after domain.Case, e Event, raiseTo domain.Tier) error
 	// SaveProgress records a hosted provider's session and link on a still-submitted case.
@@ -150,6 +154,8 @@ type Store interface {
 	// LatestRefusal is the case's most recent screening refusal of a hand approval; zero Seq if none.
 	LatestRefusal(ctx context.Context, caseID id.ID) (Refusal, error)
 	Submitted(ctx context.Context, limit int) ([]domain.Case, error)
+	// LatestCase is the party's most recent case; domain.ErrNotFound when there is none.
+	LatestCase(ctx context.Context, party id.ID) (domain.Case, error)
 	// ApprovedCase is the party's approved case of the highest tier, latest first.
 	ApprovedCase(ctx context.Context, party id.ID) (domain.Case, string, error)
 	AddEvent(ctx context.Context, e Event) error
@@ -166,6 +172,11 @@ type Service struct {
 	clk     clock.Clock
 	ids     id.Generator
 }
+
+// RateLimit refuses a submission; waiting Period always clears it.
+type RateLimit struct{ Period time.Duration }
+
+func (RateLimit) Error() string { return "compliance: too many submissions; try again later" }
 
 type Deps struct {
 	Store   Store
@@ -188,6 +199,32 @@ func aad(cid id.ID) string { return "compliance.pii:" + cid.String() }
 // Submit opens a verification for the party's next tier and tries the provider once. A provider
 // that is down does not fail the submission: the case waits and Sweep retries.
 func (s *Service) Submit(ctx context.Context, party id.ID, target domain.Tier, sub domain.Submission) (domain.Case, error) {
+	return s.SubmitOnce(ctx, party, "", target, sub)
+}
+
+// SubmitOnce is Submit for a client request: the same key answers with the case it opened first,
+// however that case has moved on, and never opens or pays for another. Only a submission that
+// would open a case counts against the daily limit (the store counts it as it inserts).
+//
+// The key is matched to the party and tier, not to the personal details: those are sealed, and
+// a repeat with other details under the same key gets the first case.
+func (s *Service) SubmitOnce(ctx context.Context, party id.ID, key string, target domain.Tier, sub domain.Submission) (domain.Case, error) {
+	replay := func() (domain.Case, bool, error) {
+		if key == "" {
+			return domain.Case{}, false, nil
+		}
+		c, err := s.store.CaseByKey(ctx, party, key)
+		if errors.Is(err, domain.ErrNotFound) {
+			return domain.Case{}, false, nil
+		}
+		if err == nil && c.Target != target {
+			err = ErrKeyReused
+		}
+		return c, err == nil, err
+	}
+	if c, found, err := replay(); found || err != nil {
+		return c, err
+	}
 	now := s.clk.Now()
 	if err := sub.Validate(target, now); err != nil {
 		return domain.Case{}, err
@@ -206,6 +243,7 @@ func (s *Service) Submit(ctx context.Context, party id.ID, target domain.Tier, s
 	if err != nil {
 		return domain.Case{}, err
 	}
+	c.IdempotencyKey = key
 	raw, err := json.Marshal(sub)
 	if err != nil {
 		return domain.Case{}, err
@@ -215,6 +253,15 @@ func (s *Service) Submit(ctx context.Context, party id.ID, target domain.Tier, s
 		return domain.Case{}, err
 	}
 	if err := s.store.InsertCase(ctx, c, sealed, Event{Party: party, Case: &c.ID, Action: "submitted", At: now}); err != nil {
+		// A concurrent request with the same key won: either index can be the one that says so.
+		if errors.Is(err, domain.ErrDuplicateKey) || (key != "" && errors.Is(err, domain.ErrCaseOpen)) {
+			if c, found, rerr := replay(); found || rerr != nil {
+				return c, rerr
+			}
+		}
+		if errors.Is(err, domain.ErrDailyLimit) {
+			return domain.Case{}, RateLimit{Period: 24 * time.Hour}
+		}
 		return domain.Case{}, err
 	}
 	if got, err := s.Process(ctx, c.ID); err == nil {
@@ -364,6 +411,13 @@ func (s *Service) Sweep(ctx context.Context) error {
 // Standing is the tier and access flag eligibility reads. Callers treat an error as refusal.
 func (s *Service) Standing(ctx context.Context, party id.ID) (Standing, error) {
 	return s.store.Standing(ctx, party)
+}
+
+// LatestCase is the party's most recent verification, for the party itself. It carries no
+// personal data, but its link and reason are sensitive: show the link to its owner only, and the
+// reason to nobody outside staff.
+func (s *Service) LatestCase(ctx context.Context, party id.ID) (domain.Case, error) {
+	return s.store.LatestCase(ctx, party)
 }
 
 // Identity is what verification established about a party, for a use that has to pass it to a

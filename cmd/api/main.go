@@ -53,8 +53,9 @@ func run(log *slog.Logger) error {
 	defer bootstrap.ClosePool(pool, log, 5*time.Second)
 	var ports bootstrap.Ports
 	var funding *bootstrap.Funding
+	var core *bootstrap.Core
 	if len(cfg.EncryptionKeys) > 0 {
-		core, err := bootstrap.BuildCore(ctx, pool, cfg, log, clock.System{}, bootstrap.CoreProviders{})
+		core, err = bootstrap.BuildCore(ctx, pool, cfg, log, clock.System{}, bootstrap.CoreProviders{})
 		if err != nil {
 			return err
 		}
@@ -91,10 +92,11 @@ func run(log *slog.Logger) error {
 	})
 	payout.Webhooks.Register(mux)
 	funding.Register(mux)
+	core.RegisterCustomerAPI(mux, log)
 
 	srv := &http.Server{
 		Addr:              cfg.APIAddr,
-		Handler:           closeWhileDraining(mux, &draining),
+		Handler:           httpx.ClientSource(cfg.TrustedProxies, closeWhileDraining(mux, &draining)),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 	}

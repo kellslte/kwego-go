@@ -57,7 +57,7 @@ Inbound, a bare hash is still accepted, because production receives them today.
 
 ## Not done, and needed before a pilot
 
-1. **Customer HTTP API** for registration, sign-in and KYC does not exist; `GET/POST /funding/accounts` accept a session token that nothing over HTTP can issue yet. There is also no `api/openapi.yaml` yet.
+1. **Customer HTTP API.** Built (ADR 0010); `api/openapi.yaml` is the contract.
 2. **A reconciliation cycle against the real provider.** Built against the contract only. To confirm in the sandbox: which time the report's period filters on (created or last changed); that `amount` is the net applied to the wallet, as the status endpoint's is; how a pay-in return or chargeback row names the original order; and whether the report is ever paged (the contract shows no paging).
 3. **Sandbox confirmation** of what the contract leaves open: the values of `operStatus` and `complianceStatus` (we credit only `captured` with `clean` or `approved`); whether a payin can read `settled` after `captured` (today it is held, not credited); whether a refunded payin itself changes status; whether a GBP payin always carries the IBAN (it is optional for UK transfers, and without it the payin is held); which form of `Authorization` is sent.
 4. **Account closed or blocked by the provider** (`virtualAccountActionNotification`) is not reflected: the customer keeps seeing the IBAN.

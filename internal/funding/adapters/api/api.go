@@ -7,10 +7,10 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/kwegofx/kwegofx/internal/funding/app"
 	"github.com/kwegofx/kwegofx/internal/funding/domain"
+	"github.com/kwegofx/kwegofx/internal/platform/httpx"
 	"github.com/kwegofx/kwegofx/internal/platform/id"
 	"github.com/kwegofx/kwegofx/internal/platform/problem"
 )
@@ -38,8 +38,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 func (h *Handler) authed(next func(http.ResponseWriter, *http.Request, id.ID)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || token == "" {
+		token, ok := httpx.Bearer(r)
+		if !ok {
 			problem.Write(w, problem.Unauthenticated)
 			return
 		}
@@ -90,8 +90,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, party id.ID) {
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request, party id.ID) {
 	// Required by convention but not stored: this operation is idempotent per party (ADR 0009).
-	if r.Header.Get("Idempotency-Key") == "" {
-		problem.Write(w, problem.IdempotencyNeeded)
+	if !httpx.RequireIdempotencyKey(w, r) {
 		return
 	}
 	var in struct {
@@ -104,10 +103,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, party id.ID) {
 		DocumentCountry string `json:"document_country"`
 		DocumentExpiry  string `json:"document_expiry"`
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&in); err != nil {
-		problem.Write(w, problem.New("bad_request", http.StatusBadRequest, "The request could not be read"))
+	if !httpx.ReadJSON(w, r, &in) {
 		return
 	}
 	a, err := h.Funding.RequestAccount(r.Context(), party, domain.Details{

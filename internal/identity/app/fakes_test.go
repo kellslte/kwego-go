@@ -3,6 +3,7 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -132,12 +133,19 @@ func (m *memStore) RevokeSession(_ context.Context, sid id.ID, now time.Time) er
 	}
 	return nil
 }
-func (m *memStore) PutChallenge(_ context.Context, ch domain.Challenge) error {
+func (m *memStore) ReplaceChallenge(_ context.Context, before *domain.Challenge, ch domain.Challenge) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	old := m.chals[ck(ch.Party, ch.Purpose)]
+	old, exists := m.chals[ck(ch.Party, ch.Purpose)]
+	if exists != (before != nil) || (before != nil && (old.ID != before.ID || old.Version != before.Version)) {
+		return app.ErrConcurrentUpdate
+	}
+	if exists && old.ID == ch.ID && old.Consumed {
+		return errors.New("a challenge cannot be reopened") // as the database refuses
+	}
+	ch.Consumed = false
 	ch.Version = old.Version + 1
-	if old.ID == (id.ID{}) {
+	if !exists {
 		ch.Version = 0
 	}
 	m.chals[ck(ch.Party, ch.Purpose)] = ch

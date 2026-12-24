@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"github.com/kwegofx/kwegofx/internal/platform/money"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/kwegofx/kwegofx/internal/payout/adapters/provider/httpprovider"
+	"github.com/kwegofx/kwegofx/internal/platform/httpx"
 )
 
 // catalog lists the provider integrations this build contains. ADDING A PROVIDER
@@ -48,6 +50,9 @@ type Config struct {
 	AuditWindow time.Duration
 	RelayEvery  time.Duration
 
+	// TrustedProxies are the proxies whose X-Forwarded-For is believed for a caller's address.
+	TrustedProxies []netip.Prefix
+
 	// ShutdownDrain is how long the api keeps serving, with /readyz failing, after a stop signal,
 	// so a load balancer stops routing to it first. ShutdownGrace then bounds how long in-flight
 	// requests (api) or job runs (worker) may take to finish before they are cut.
@@ -77,6 +82,7 @@ const minSecret = 16
 //	KWEGO_SHUTDOWN_DRAIN          api: keep serving, not ready, after a stop signal (default 0s)
 //	KWEGO_SHUTDOWN_GRACE          time in-flight requests / job runs get to finish  (default 30s)
 //	KWEGO_LOG_*                   see internal/platform/logging
+//	KWEGO_TRUSTED_PROXIES         comma list of proxy CIDRs whose X-Forwarded-For is believed (default none)
 //	KWEGO_ENCRYPTION_KEYS         ID:BASE64 list of 32-byte keys, e.g. k1:...,k2:...  (never logged)
 //	KWEGO_ENCRYPTION_KEY_CURRENT  the ID in that list that seals new data
 //	KWEGO_PAYOUT_CURRENCIES       CODE:EXPONENT list, e.g. GBP:2,NGN:2 (required with a provider)
@@ -113,6 +119,9 @@ func LoadConfig(env func(string) string) (Config, error) {
 	}
 	if c.RelayEvery, err = duration(env, "KWEGO_RELAY_EVERY", 10*time.Second, time.Second); err != nil {
 		return Config{}, err
+	}
+	if c.TrustedProxies, err = httpx.ParsePrefixes(split(env("KWEGO_TRUSTED_PROXIES"))); err != nil {
+		return Config{}, fmt.Errorf("KWEGO_TRUSTED_PROXIES: %w", err)
 	}
 	if c.ShutdownDrain, err = duration(env, "KWEGO_SHUTDOWN_DRAIN", 0, 0); err != nil {
 		return Config{}, err

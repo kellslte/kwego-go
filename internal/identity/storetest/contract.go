@@ -183,12 +183,28 @@ func Run(t *testing.T, newStore func(t *testing.T) app.Store) {
 			t.Fatal(err)
 		}
 		fresh := domain.NewChallenge(id.V7{}.New(), p.ID, domain.PurposeEmail, p.Email, h(2), base)
-		if err := s.PutChallenge(ctx, fresh); err != nil {
+		if err := s.ReplaceChallenge(ctx, &first, fresh); !errors.Is(err, app.ErrConcurrentUpdate) {
+			t.Fatalf("a replacement over a stale read must lose: %v", err)
+		}
+		if err := s.ReplaceChallenge(ctx, nil, fresh); !errors.Is(err, app.ErrConcurrentUpdate) {
+			t.Fatalf("one already exists: %v", err)
+		}
+		now, _ := s.LiveChallenge(ctx, p.ID, domain.PurposeEmail)
+		if err := s.ReplaceChallenge(ctx, &now, fresh); err != nil {
 			t.Fatal(err)
 		}
 		got, _ := s.LiveChallenge(ctx, p.ID, domain.PurposeEmail)
 		if !bytes.Equal(got.CodeHash, h(2)) || got.Attempts != 0 || got.Consumed {
 			t.Fatalf("the new code starts clean: %+v", got)
+		}
+		// A spent code is never put back.
+		used, _ := got.Attempt(true, base)
+		if err := s.SaveChallenge(ctx, got, used); err != nil {
+			t.Fatal(err)
+		}
+		used, _ = s.LiveChallenge(ctx, p.ID, domain.PurposeEmail)
+		if err := s.ReplaceChallenge(ctx, &used, used); err == nil {
+			t.Fatal("a spent code was put back")
 		}
 		if _, err := s.LiveChallenge(ctx, p.ID, domain.PurposePhone); !errors.Is(err, app.ErrNotFound) {
 			t.Fatalf("%v", err)
